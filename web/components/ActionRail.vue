@@ -20,9 +20,12 @@
  * 展开方向(direction,默认 left)只影响面板锚点与收起位移的轴向/符号,由
  * .rail--xxx 方向类覆写两个 CSS 变量实现,动画机制四个方向完全一致。
  *
- * 4. **触屏/窄窗换「动作面板形态」**(useCompactRail 探测 hover:none 或 max-width 600px):
- *    胶囊是单行绝对定位、右缘锚定向左摊开,13 个按钮 ≈ 396px 比手机屏还宽,最左的
- *    按钮直接推出屏幕;而且触屏收不到 hover —— tooltip 文案看不见、纯图标猜不出动作。
+ * 4. **触屏/手机换「动作面板形态」**(useCompactRail 探测 hover:none 或 max-width 600px):
+ *    胶囊是单行绝对定位、右缘锚定向左摊开,13 个按钮 ≈ 396px,裁剪边是栏滚动层
+ *    (.col-scroll)的左缘而不是屏幕;而且触屏收不到 hover —— tooltip 文案看不见、
+ *    纯图标猜不出动作。
+ *    桌面窄窗(两栏模式 861–980px)不降级成面板,而是把胶囊整体缩一档(见下方
+ *    「窄窗带」媒体查询):13 钮 ≈ 332px,重新塞得进栏宽,hover 体验原样保留。
  *    所以该形态下面板整套不渲染,「更多」改弹**全屏遮罩 + 贴底动作面板**(teleport 到
  *    body,复用 ModalShell 的 .modal-overlay/.modal 骨架与 .guide-* 动画):每项「图标 +
  *    menuLabel 短名 + tooltip 说明」,纵向列表用满整屏高度,遮罩顺带交代「在操作哪张卡」。
@@ -237,6 +240,33 @@ function menuDesc(a: RailAction): string {
   display: inline-flex;
   align-items: center;
   flex: none;
+}
+
+/* ---------- 窄窗带(两栏模式 861–980px):胶囊缩一档,而不是降级成面板 ----------
+   两栏下栏宽 = (W−54)/2 ≈ 404–463px,而「rail 锚点到栏裁剪边」还要再扣掉
+   栏边框+内衬(30)+ 卡边框+内衬(17)+ 细滚动条(~12)≈ 47+sb —— 全尺寸胶囊
+   (13 钮 396+2 边框 ≈ 398)要 W ≥ ~970 才放得下,861–980 带内必被左缘裁切。
+   缩档后:13×24 + 12×1(gap)+ 2×3(pad)+ 2 边框 ≈ 332 ≤ 带内最窄可放宽 ~344,
+   整带装得下(11 钮的普通卡余量更大)。动画数学不吃亏:收拢位移按「按钮自身
+   尺寸的倍数」算,胶囊圆角由 --rail-btn 派生,尺寸变小只会整体等比收紧。
+   将来若加第 14 个动作,这里要再扣 25px(24+1),带内最窄余量吃紧时把上限 980 抬高。 */
+@media (min-width: 861px) and (max-width: 980px) {
+  .rail {
+    --rail-btn: 24px;
+    --rail-gap: 1px;
+    --rail-pad: 3px;
+  }
+
+  /* naive-ui 把尺寸变量作为行内自定义属性挂在按钮自己身上,普通规则压不动,
+     只能 !important(与 style.css 里 .col-head .add-toggle 同款手法)。
+     圆钮要同时压两个:Button.mjs 里 `--n-width: circle ? height` 是**独立**的行内变量,
+     只改 --n-height 会得到一个「高 24 宽 28」的椭圆。两个 24px 都必须与上面
+     --rail-btn 同步 —— 前者是按钮真实盒尺寸,后者是胶囊背板圆角/留白的派生源,
+     改一漏一几何就会劈叉。 */
+  .rail :deep(.n-button) {
+    --n-height: 24px !important;
+    --n-width: 24px !important;
+  }
 }
 
 .rail__panel {
