@@ -222,6 +222,13 @@ const MAX_BUFFERED_CHUNKS = 32;
 /** 已结束的传输记录在快照里保留多久(给 UI 足够时间看到结果)。 */
 const FINISHED_TTL_MS = 60_000;
 /**
+ * 传输历史保留期:从「删除」标记起算 7 天,过期清理。未删除的记录不按时间过期
+ * (那是用户还留着看的),靠 HISTORY_CAP 条数兜底。
+ */
+const HISTORY_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+/** 历史条数上限(新在前):防止长期活跃把 history.json 撑大。 */
+const HISTORY_CAP = 2000;
+/**
  * 断点续传窗口:链路断开后保留半截文件 / 发送侧暂存这么久,期间对方重连就从
  * 已落盘字节接着传;超时才放弃并清理。10 分钟够覆盖 Wi-Fi 抖动、termux 被系统
  * 挂起、对端重启这类常见中断,又不至于让半截文件长期占着收件箱配额。
@@ -388,6 +395,8 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
   const queuePath = join(root, 'queue.json');
   /** 跨重启续传台账:只存「传了一半、还能接着传」的进出站条目。 */
   const resumePath = join(root, 'resume.json');
+  /** 传输历史:每条投送的终态留痕;收件箱删除只打 deletedAt 标记,过期再清。 */
+  const historyPath = join(root, 'history.json');
   for (const dir of [root, messagesDir, filesDir, tmpDir]) {
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   }
@@ -421,10 +430,13 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
   /** 关闭中:此时不再向状态推送广播(控制端口可能已经收了)。 */
   let closing = false;
   let items: DirectItem[] = readIndex();
+  /** 投送历史(新在前);启动时顺手把过期条目清掉。 */
+  let history: HistoryRecord[] = readHistory();
   // 上次没来得及投出去的离线队列:恢复成 queued 状态,等会话建立后自动补发。
   loadQueue();
   // 上次退出时还没传完的进出站传输:恢复成 paused,等对方重连/重新提议接着传。
   loadResume();
+  purgeHistory(Date.now());
   let timer: ReturnType<typeof setInterval> | undefined;
 
   function readIndex(): DirectItem[] {
@@ -512,6 +524,85 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
     const tmp = `${queuePath}.tmp`;
     writeFileSync(tmp, JSON.stringify(records, null, 2), 'utf8');
     renameSync(tmp, queuePath);
+  }
+
+  /** 一条投送历史:终态才落笔,文本与文件、收与发同一张表。 */
+  interface HistoryRecord {
+    id: string;
+    direction: 'send' | 'receive';
+    kind: 'text' | 'file';
+    name?: string;
+    size: number;
+    /** 对端 deviceId(发送时的 to / 接收时的 from)。 */
+    peer: string;
+    createdAt: number;
+    finishedAt: number;
+    result: 'ok' | 'failed' | 'canceled';
+    error?: string;
+    /** 另存到用户目录时的目标目录与落点(external = 收件箱只有回执)。 */
+    saveDir?: string;
+    external?: boolean;
+    path?: string;
+    batchId?: string;
+    /** 用户从收件箱删掉的时间;过了保留期这条记录才真正清掉。 */
+    deletedAt?: number;
+  }
+
+  function readHistory(): HistoryRecord[] {
+    try {
+      const parsed = JSON.parse(readFileSync(historyPath, 'utf8')) as unknown;
+      if (!Array.isArray(parsed)) return [];
+      return parsed.filter((v): v is HistoryRecord => {
+        if (typeof v !== 'object' || v === null) return false;
+        const h = v as Record<string, unknown>;
+        return (
+          typeof h.id === 'string' &&
+          (h.direction === 'send' || h.direction === 'receive') &&
+          (h.kind === 'text' || h.kind === 'file') &&
+          typeof h.peer === 'string' &&
+          typeof h.size === 'number' &&
+          typeof h.createdAt === 'number' &&
+          typeof h.finishedAt === 'number' &&
+          (h.result === 'ok' || h.result === 'failed' || h.result === 'canceled')
+        );
+      });
+    } catch {
+      return [];
+    }
+  }
+
+  function saveHistory(): void {
+    const tmp = `${historyPath}.tmp`;
+    writeFileSync(tmp, JSON.stringify(history, null, 2), 'utf8');
+    renameSync(tmp, historyPath);
+  }
+
+  /**
+   * 记一条终态。同一个 id 只留最后一条:续传/重提议都是同一个 id,失败重来
+   * 也不该在历史里堆成两条。新记录放最前,条数上限按尾部裁。
+   */
+  function recordHistory(rec: HistoryRecord): void {
+    history = history.filter((h) => h.id !== rec.id);
+    history.unshift(rec);
+    if (history.length > HISTORY_CAP) history.length = HISTORY_CAP;
+    saveHistory();
+    log('debug', `传输历史 +${rec.direction}/${rec.kind} id=${rec.id} result=${rec.result}${rec.error ? ` error=${rec.error}` : ''}`);
+  }
+
+  /** 过期清理:deletedAt 起算超过保留期才删;未删除的只受条数上限约束。 */
+  function purgeHistory(now: number): void {
+    const kept = history.filter((h) => !(h.deletedAt !== undefined && now - h.deletedAt > HISTORY_RETENTION_MS));
+    if (kept.length === history.length) return;
+    history = kept;
+    saveHistory();
+  }
+
+  /** 收件箱删除只打标记:历史里同 id 的那条留到过期。 */
+  function markHistoryDeleted(id: string): void {
+    const rec = history.find((h) => h.id === id);
+    if (!rec || rec.deletedAt !== undefined) return;
+    rec.deletedAt = Date.now();
+    saveHistory();
   }
 
   /**
@@ -821,6 +912,8 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
   }
 
   function cancelOutgoing(out: OutgoingTransfer, error: string, tx?: DirectTransport): void {
+    // 已经收尾过的条目不再记第二次:历史要的是这次投送的最终结果。
+    const wasTerminal = out.state === 'done' || out.state === 'failed';
     if (out.fd !== undefined) {
       try { closeSync(out.fd); } catch { /* 已关闭 */ }
       out.fd = undefined;
@@ -835,6 +928,21 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
     // 排队项失败/超时也要从台账里划掉,否则重启后又把它捞回来。
     saveQueue();
     saveResume();
+    if (!wasTerminal) {
+      recordHistory({
+        id: out.id,
+        direction: 'send',
+        kind: out.kind,
+        ...(out.name ? { name: out.name } : {}),
+        size: out.size,
+        peer: out.deviceId,
+        createdAt: out.createdAt,
+        finishedAt: out.finishedAt,
+        result: 'failed',
+        error,
+        ...(out.batchId ? { batchId: out.batchId } : {}),
+      });
+    }
     if (tx && out.state === 'failed') {
       sendControl(tx, out.deviceId, { kind: 'direct-cancel', id: out.id, fromDeviceId: '', reason: error });
     }
@@ -854,6 +962,19 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
     releaseSource(out);
     saveQueue();
     saveResume();
+    recordHistory({
+      id: out.id,
+      direction: 'send',
+      kind: out.kind,
+      ...(out.name ? { name: out.name } : {}),
+      size: out.size,
+      peer: out.deviceId,
+      createdAt: out.createdAt,
+      finishedAt: out.finishedAt,
+      result: ok ? 'ok' : 'failed',
+      ...(out.error ? { error: out.error } : {}),
+      ...(out.batchId ? { batchId: out.batchId } : {}),
+    });
     log(ok ? 'info' : 'warn', `发送${ok ? '完成' : '失败'} id=${out.id} to=${out.deviceId} name=${out.name ?? ''} size=${out.size} bytesDone=${out.bytesDone}${ok ? '' : ` error=${out.error ?? ''}`}`);
     notify();
   }
@@ -1077,6 +1198,20 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
         if (written !== body.length) throw new Error('short write');
       } catch (err) {
         log('warn', `写入失败 id=${inc.id} name=${inc.name} bytesDone=${inc.bytesDone} tmp=${inc.tmpPath}${errFields(err)}`);
+        recordHistory({
+          id: inc.id,
+          direction: 'receive',
+          kind: 'file',
+          name: inc.name,
+          size: inc.size,
+          peer: inc.from,
+          createdAt: inc.createdAt,
+          finishedAt: Date.now(),
+          result: 'failed',
+          error: `本机写入失败:${err instanceof Error ? err.message : String(err)}`,
+          ...(inc.saveDir ? { saveDir: inc.saveDir, external: true } : {}),
+          ...(inc.batchId ? { batchId: inc.batchId } : {}),
+        });
         tx.control(inc.from, {
           kind: 'direct-cancel',
           id: inc.id,
@@ -1104,6 +1239,20 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
     inc.fd = undefined;
     if (inc.hash.digest('hex') !== inc.sha256) {
       log('warn', `文件校验失败 id=${inc.id} name=${inc.name} size=${inc.size}`);
+      recordHistory({
+        id: inc.id,
+        direction: 'receive',
+        kind: 'file',
+        name: inc.name,
+        size: inc.size,
+        peer: inc.from,
+        createdAt: inc.createdAt,
+        finishedAt: Date.now(),
+        result: 'failed',
+        error: '文件校验失败(sha256 不一致)',
+        ...(inc.saveDir ? { saveDir: inc.saveDir, external: true } : {}),
+        ...(inc.batchId ? { batchId: inc.batchId } : {}),
+      });
       tx.control(inc.from, { kind: 'direct-result', id: inc.id, fromDeviceId: '', ok: false, error: '文件校验失败(sha256 不一致)' });
       cleanupIncoming(inc);
       notify();
@@ -1114,12 +1263,40 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
       renameSync(inc.tmpPath, finalPath);
     } catch (err) {
       log('warn', `落盘失败 id=${inc.id} name=${inc.name} size=${inc.size} tmp=${inc.tmpPath} final=${finalPath}${errFields(err)}`);
+      recordHistory({
+        id: inc.id,
+        direction: 'receive',
+        kind: 'file',
+        name: inc.name,
+        size: inc.size,
+        peer: inc.from,
+        createdAt: inc.createdAt,
+        finishedAt: Date.now(),
+        result: 'failed',
+        error: `落盘失败:${err instanceof Error ? err.message : String(err)}`,
+        ...(inc.saveDir ? { saveDir: inc.saveDir, external: true } : {}),
+        ...(inc.batchId ? { batchId: inc.batchId } : {}),
+      });
       tx.control(inc.from, { kind: 'direct-result', id: inc.id, fromDeviceId: '', ok: false, error: `落盘失败:${err instanceof Error ? err.message : String(err)}` });
       cleanupIncoming(inc);
       notify();
       return;
     }
     log('info', `文件已落盘 id=${inc.id} name=${inc.name} size=${inc.size} mode=${inc.saveDir ? '另存' : '收件箱'} path=${finalPath}`);
+    recordHistory({
+      id: inc.id,
+      direction: 'receive',
+      kind: 'file',
+      name: inc.name,
+      size: inc.size,
+      peer: inc.from,
+      createdAt: inc.createdAt,
+      finishedAt: Date.now(),
+      result: 'ok',
+      ...(inc.saveDir ? { saveDir: inc.saveDir, external: true } : {}),
+      path: finalPath,
+      ...(inc.batchId ? { batchId: inc.batchId } : {}),
+    });
     items.unshift({
       kind: 'file',
       id: inc.id,
@@ -1155,6 +1332,16 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
     };
     items.unshift(item);
     saveIndex();
+    recordHistory({
+      id,
+      direction: 'receive',
+      kind: 'text',
+      size: data.length,
+      peer: from,
+      createdAt: item.createdAt,
+      finishedAt: Date.now(),
+      result: 'ok',
+    });
   }
 
   function newOutgoing(
@@ -1273,6 +1460,20 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
     for (const inc of [...incoming.values()]) {
       if (inc.state === 'paused' && now - (inc.pausedAt ?? now) > DIRECT_RESUME_TTL_MS) {
         log('info', `接收半截过期 id=${inc.id} name=${inc.name} pausedAt=${inc.pausedAt ?? now} TTL=${DIRECT_RESUME_TTL_MS}`);
+        recordHistory({
+          id: inc.id,
+          direction: 'receive',
+          kind: 'file',
+          name: inc.name,
+          size: inc.size,
+          peer: inc.from,
+          createdAt: inc.createdAt,
+          finishedAt: now,
+          result: 'failed',
+          error: '续传超时,半截文件已清理',
+          ...(inc.saveDir ? { saveDir: inc.saveDir, external: true } : {}),
+          ...(inc.batchId ? { batchId: inc.batchId } : {}),
+        });
         cleanupIncoming(inc);
         notify();
         continue;
@@ -1280,6 +1481,20 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
       if (inc.state === 'transferring' && now - inc.lastProgressAt > DIRECT_STALL_TIMEOUT_MS) {
         // 会话还挂着却没进展(对端假死):丢弃半截,等它重连后重新提议。
         log('warn', `接收停滞 id=${inc.id} name=${inc.name} bytesDone=${inc.bytesDone} 超时=${DIRECT_STALL_TIMEOUT_MS}`);
+        recordHistory({
+          id: inc.id,
+          direction: 'receive',
+          kind: 'file',
+          name: inc.name,
+          size: inc.size,
+          peer: inc.from,
+          createdAt: inc.createdAt,
+          finishedAt: now,
+          result: 'failed',
+          error: '对端长时间无进展,已放弃这半截',
+          ...(inc.saveDir ? { saveDir: inc.saveDir, external: true } : {}),
+          ...(inc.batchId ? { batchId: inc.batchId } : {}),
+        });
         cleanupIncoming(inc);
         notify();
       }
@@ -1302,6 +1517,8 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
       const tx = deps.getTransport?.(out.deviceId);
       if (tx) flushQueued(out.deviceId, tx);
     }
+    // 历史清理:删除标记过期才真正删,平时这次调用什么都不做。
+    purgeHistory(now);
   }, 1000);
   timer.unref();
 
@@ -1310,6 +1527,20 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
     if (inc.state !== 'pending') return false;
     if (!accept) {
       log('info', `拒绝接收 id=${inc.id} from=${inc.from} name=${inc.name} reason=${reason ?? '对方拒绝了接收'}`);
+      recordHistory({
+        id: inc.id,
+        direction: 'receive',
+        kind: 'file',
+        name: inc.name,
+        size: inc.size,
+        peer: inc.from,
+        createdAt: inc.createdAt,
+        finishedAt: Date.now(),
+        result: 'canceled',
+        error: reason ?? '对方拒绝了接收',
+        ...(inc.saveDir ? { saveDir: inc.saveDir, external: true } : {}),
+        ...(inc.batchId ? { batchId: inc.batchId } : {}),
+      });
       tx.control(inc.from, { kind: 'direct-reply', id: inc.id, fromDeviceId: '', accept: false, reason: reason ?? '对方拒绝了接收' });
       cleanupIncoming(inc);
       notify();
@@ -1319,6 +1550,20 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
     const free = freeBytesAt(tmpDir);
     if (free !== undefined && free < inc.size + DISK_GUARD_MIN_FREE_BYTES) {
       log('warn', `确认接收被拒 id=${inc.id} name=${inc.name} 原因=磁盘不足 free=${free} need=${inc.size + DISK_GUARD_MIN_FREE_BYTES}`);
+      recordHistory({
+        id: inc.id,
+        direction: 'receive',
+        kind: 'file',
+        name: inc.name,
+        size: inc.size,
+        peer: inc.from,
+        createdAt: inc.createdAt,
+        finishedAt: Date.now(),
+        result: 'failed',
+        error: '本机磁盘可用空间不足',
+        ...(saveDir ? { saveDir, external: true } : {}),
+        ...(inc.batchId ? { batchId: inc.batchId } : {}),
+      });
       tx.control(inc.from, {
         kind: 'direct-result',
         id: inc.id,
@@ -1339,6 +1584,20 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
       inc.hash = createHash('sha256');
     } catch (err) {
       log('warn', `创建临时文件失败 id=${inc.id} name=${inc.name} tmp=${inc.tmpPath}${errFields(err)}`);
+      recordHistory({
+        id: inc.id,
+        direction: 'receive',
+        kind: 'file',
+        name: inc.name,
+        size: inc.size,
+        peer: inc.from,
+        createdAt: inc.createdAt,
+        finishedAt: Date.now(),
+        result: 'failed',
+        error: `创建临时文件失败:${err instanceof Error ? err.message : String(err)}`,
+        ...(saveDir ? { saveDir, external: true } : {}),
+        ...(inc.batchId ? { batchId: inc.batchId } : {}),
+      });
       tx.control(inc.from, { kind: 'direct-result', id: inc.id, fromDeviceId: '', ok: false, error: `创建临时文件失败:${err instanceof Error ? err.message : String(err)}` });
       cleanupIncoming(inc);
       notify();
@@ -1415,6 +1674,8 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
       if (idx < 0) return false;
       const [item] = items.splice(idx, 1);
       saveIndex();
+      // 收件箱的「删除」只是把这条投影撤掉;历史里留标记,过了保留期才清。
+      markHistoryDeleted(id);
       if (item && item.kind === 'file' && !item.external) {
         try { await fs.rm(item.path, { force: true }); } catch { /* 清理失败不影响索引 */ }
       }
@@ -1745,6 +2006,18 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
       out.finishedAt = Date.now();
       releaseSource(out);
       saveQueue();
+      recordHistory({
+        id: out.id,
+        direction: 'send',
+        kind: out.kind,
+        ...(out.name ? { name: out.name } : {}),
+        size: out.size,
+        peer: out.deviceId,
+        createdAt: out.createdAt,
+        finishedAt: out.finishedAt,
+        result: 'canceled',
+        ...(out.batchId ? { batchId: out.batchId } : {}),
+      });
       notify();
       return true;
     },

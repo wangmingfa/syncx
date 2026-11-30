@@ -1,7 +1,8 @@
 ///|
-/// 盘上台账三件套:`index.json`(收件箱条目)/ `queue.json`(离线排队)/
-/// `resume.json`(跨重启续传)。键名与 Node `src/direct.ts` 的落盘格式逐字
-/// 对齐 —— 三端可能先后接管同一份数据目录,谁都不能写出自家才认的形态。
+/// 盘上台账四件套:`index.json`(收件箱条目)/ `queue.json`(离线排队)/
+/// `resume.json`(跨重启续传)/ `history.json`(投送历史)。键名与 Node
+/// `src/direct.ts` 的落盘格式逐字对齐 —— 三端可能先后接管同一份数据目录,
+/// 谁都不能写出自家才认的形态。
 /// 全部容忍坏文件:坏账当作没有,绝不让启动失败卡死主流程。
 
 ///|
@@ -183,6 +184,198 @@ async fn DirectService::save_index(self : DirectService) -> Unit {
     arr.push(item_to_json(item))
   }
   save_json_atomic(self.index_path, Json::array(arr).stringify())
+}
+
+///|
+/// 历史条目 → JSON(与 Node 的 recordHistory 落盘键序一致;空值键不写)。
+fn history_to_json(rec : HistoryRecord) -> Json {
+  let map : Map[String, Json] = Map([])
+  map.set("id", Json::string(rec.id))
+  map.set("direction", Json::string(rec.direction))
+  map.set("kind", Json::string(rec.kind))
+  match rec.name {
+    Some(name) => map.set("name", Json::string(name))
+    None => ()
+  }
+  map.set("size", Json::number(rec.size.to_double()))
+  map.set("peer", Json::string(rec.peer))
+  map.set("createdAt", Json::number(rec.created_at.to_double()))
+  map.set("finishedAt", Json::number(rec.finished_at.to_double()))
+  map.set("result", Json::string(rec.result))
+  match rec.error {
+    Some(error) => map.set("error", Json::string(error))
+    None => ()
+  }
+  match rec.save_dir {
+    Some(dir) => map.set("saveDir", Json::string(dir))
+    None => ()
+  }
+  match rec.external {
+    Some(flag) => map.set("external", Json::boolean(flag))
+    None => ()
+  }
+  match rec.path {
+    Some(path) => map.set("path", Json::string(path))
+    None => ()
+  }
+  match rec.batch_id {
+    Some(batch_id) => map.set("batchId", Json::string(batch_id))
+    None => ()
+  }
+  match rec.deleted_at {
+    Some(at) => map.set("deletedAt", Json::number(at.to_double()))
+    None => ()
+  }
+  Json::object(map)
+}
+
+///|
+/// 从 JSON 解一条历史(形状不对整条丢弃,与 readIndex 同口径)。
+fn history_from_json(value : Json) -> HistoryRecord? {
+  let obj = match value {
+    Object(fields) => fields
+    _ => return None
+  }
+  let id = match get_str(obj, "id") {
+    Some(id) if is_safe_id(id) => id
+    _ => return None
+  }
+  let direction = match get_str(obj, "direction") {
+    Some(direction) if direction == "send" || direction == "receive" => direction
+    _ => return None
+  }
+  let kind = match get_str(obj, "kind") {
+    Some(kind) if kind == "text" || kind == "file" => kind
+    _ => return None
+  }
+  let size = match get_u64(obj, "size") {
+    Some(size) => size
+    None => return None
+  }
+  let peer = match get_str(obj, "peer") {
+    Some(peer) => peer
+    None => return None
+  }
+  let created_at = match get_u64(obj, "createdAt") {
+    Some(at) => at
+    None => return None
+  }
+  let finished_at = match get_u64(obj, "finishedAt") {
+    Some(at) => at
+    None => return None
+  }
+  let result = match get_str(obj, "result") {
+    Some(result) => result
+    _ => return None
+  }
+  let rec : HistoryRecord = {
+    id,
+    direction,
+    kind,
+    name: get_str(obj, "name"),
+    size,
+    peer,
+    created_at,
+    finished_at,
+    result,
+    error: get_str(obj, "error"),
+    save_dir: get_str(obj, "saveDir"),
+    external: get_bool(obj, "external"),
+    path: get_str(obj, "path"),
+    batch_id: get_str(obj, "batchId"),
+    deleted_at: get_u64(obj, "deletedAt"),
+  }
+  Some(rec)
+}
+
+///|
+/// 读投送历史(坏文件 = 空历史)。独立函数:构造服务前就要用它。
+async fn read_history(path : String) -> Array[HistoryRecord] {
+  let raw = @fs.read_file(path) catch { _ => return [] }
+  let body = @json.parse(raw.text()) catch { _ => return [] }
+  let out : Array[HistoryRecord] = []
+  match body {
+    Array(entries) =>
+      for entry in entries {
+        match history_from_json(entry) {
+          Some(rec) => out.push(rec)
+          None => ()
+        }
+      }
+    _ => ()
+  }
+  out
+}
+
+///|
+/// 写投送历史(写失败只丢一次持久化,内存状态不受影响)。
+async fn DirectService::save_history(self : DirectService) -> Unit {
+  let arr : Array[Json] = []
+  for rec in self.history {
+    arr.push(history_to_json(rec))
+  }
+  save_json_atomic(self.history_path, Json::array(arr).stringify())
+}
+
+///|
+/// 记一条终态:同一个 id 只留最后一条(续传/重提议都是同一个 id),
+/// 新记录在前,条数上限按尾裁。
+async fn DirectService::record_history(
+  self : DirectService,
+  rec : HistoryRecord,
+) -> Unit {
+  let kept : Array[HistoryRecord] = []
+  for old in self.history {
+    if old.id != rec.id {
+      kept.push(old)
+    }
+  }
+  kept.insert(0, rec)
+  while kept.length() > HISTORY_CAP {
+    let _ = kept.remove(kept.length() - 1)
+  }
+  self.history = kept
+  self.save_history()
+}
+
+///|
+/// 过期清理:deletedAt 起算超过保留期才删;未删除的只受条数上限约束。
+async fn DirectService::purge_history(self : DirectService) -> Unit {
+  let now = now_ms()
+  let before = self.history.length()
+  let kept : Array[HistoryRecord] = []
+  for rec in self.history {
+    let expired = match rec.deleted_at {
+      Some(at) => now - at > HISTORY_RETENTION_MS
+      None => false
+    }
+    if !expired {
+      kept.push(rec)
+    }
+  }
+  if kept.length() != before {
+    self.history = kept
+    self.save_history()
+  }
+}
+
+///|
+/// 收件箱删除只打标记:历史里同 id 的那条留到过期。
+async fn DirectService::mark_history_deleted(
+  self : DirectService,
+  id : String,
+) -> Unit {
+  let mut changed = false
+  for rec in self.history {
+    if rec.id == id && rec.deleted_at is None {
+      rec.deleted_at = Some(now_ms())
+      changed = true
+      break
+    }
+  }
+  if changed {
+    self.save_history()
+  }
 }
 
 ///|

@@ -101,12 +101,17 @@ async fn DirectService::cancel_outgoing(
     }
     None => ()
   }
-  if out.state != "done" && out.state != "failed" {
+  // 已收尾过的条目不再记第二次:历史要的是这次投送的最终结果。
+  let was_terminal = out.state == "done" || out.state == "failed"
+  if !was_terminal {
     out.state = "failed"
     out.error = Some(error)
   }
   out.finished_at = Some(now_ms())
   self.release_source(out)
+  if !was_terminal {
+    self.record_history(history_of_send(out, "failed", Some(error)))
+  }
   // 排队项失败/超时也要从台账里划掉,否则重启后又把它捞回来。
   self.save_queue()
   self.save_resume()
@@ -164,6 +169,9 @@ async fn DirectService::finish_outgoing(
   }
   out.finished_at = Some(now_ms())
   self.release_source(out)
+  self.record_history(
+    history_of_send(out, if ok { "ok" } else { "failed" }, out.error),
+  )
   self.save_queue()
   self.save_resume()
   if ok {
@@ -558,6 +566,9 @@ async fn DirectService::write_sequential(
             Json::string(inc.tmp_path),
           ],
         )
+        self.record_history(
+          history_of_receive(inc, "failed", Some("本机写入失败:\{e}"), None),
+        )
         let _ = (tx.control)(
           @net.ControlMessage::DirectCancel(
             id=inc.id,
@@ -608,6 +619,14 @@ async fn DirectService::write_sequential(
         Json::number(inc.size.to_double()),
       ],
     )
+    self.record_history(
+      history_of_receive(
+        inc,
+        "failed",
+        Some("文件校验失败(sha256 不一致)"),
+        None,
+      ),
+    )
     let _ = (tx.control)(
       @net.ControlMessage::DirectResult(
         id=inc.id,
@@ -636,6 +655,9 @@ async fn DirectService::write_sequential(
           Json::string(final_path),
           Json::string(inc.save_dir.unwrap_or("")),
         ],
+      )
+      self.record_history(
+        history_of_receive(inc, "failed", Some("落盘失败:\{e}"), None),
       )
       let _ = (tx.control)(
         @net.ControlMessage::DirectResult(
@@ -679,6 +701,7 @@ async fn DirectService::write_sequential(
     }),
   )
   self.save_index()
+  self.record_history(history_of_receive(inc, "ok", None, Some(final_path)))
   self.incoming.remove(inc.id)
   let _ = (tx.control)(
     @net.ControlMessage::DirectResult(
@@ -715,15 +738,34 @@ async fn DirectService::add_text_item(self : DirectService, from : String, text 
     sb.write_char(ch)
     n += 1
   }
+  let created_at = now_ms()
   let item : DirectItem = TextItem({
     id,
     from,
-    created_at: now_ms(),
+    created_at,
     size: data.length().to_int64(),
     preview: sb.to_string(),
     path,
   })
   self.items.insert(0, item)
   self.save_index()
+  let rec : HistoryRecord = {
+    id,
+    direction: "receive",
+    kind: "text",
+    name: None,
+    size: data.length().to_int64(),
+    peer: from,
+    created_at,
+    finished_at: created_at,
+    result: "ok",
+    error: None,
+    save_dir: None,
+    external: None,
+    path: None,
+    batch_id: None,
+    deleted_at: None,
+  }
+  self.record_history(rec)
   Some(id)
 }

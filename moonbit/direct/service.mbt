@@ -78,8 +78,36 @@ struct Incoming {
 }
 
 ///|
-/// 直发服务本体。状态全在内存(收件箱条目 / 在途台账),持久化三件套
-/// (index/queue/resume)每次状态变更后落盘 —— 与 Node 同一套写盘时机。
+/// 一条投送历史(与 Node 的 `inbox/history.json` 同结构、同键序,换后端不丢历史)。
+/// 终态才落笔,文本与文件、收与发同一张表;收件箱删除只填 `deleted_at`,
+/// 过了保留期再清。「落盘失败」这类终态也在这里留痕 —— 接收端 UI 上那张卡会消失,
+/// 历史是事后唯一能对上的现场。
+priv struct HistoryRecord {
+  id : String
+  /// "send" | "receive"
+  direction : String
+  /// "text" | "file"
+  kind : String
+  name : String?
+  size : Int64
+  /// 对端 deviceId(发送时的 to / 接收时的 from)。
+  peer : String
+  created_at : Int64
+  finished_at : Int64
+  /// "ok" | "failed" | "canceled"
+  result : String
+  error : String?
+  save_dir : String?
+  external : Bool?
+  path : String?
+  batch_id : String?
+  /// 用户从收件箱删掉这条的时间;过了保留期记录才真正清掉。
+  mut deleted_at : Int64?
+}
+
+///|
+/// 直发服务本体。状态全在内存(收件箱条目 / 在途台账),持久化四件套
+/// (index/queue/resume/history)每次状态变更后落盘 —— 与 Node 同一套写盘时机。
 pub struct DirectService {
   priv messages_dir : String
   priv files_dir : String
@@ -87,9 +115,12 @@ pub struct DirectService {
   priv index_path : String
   priv queue_path : String
   priv resume_path : String
+  priv history_path : String
   priv outgoing : Map[String, Outgoing]
   priv incoming : Map[String, Incoming]
   priv items : Array[DirectItem]
+  /// 投送历史(新在前);启动与定时器各清一次过期条目。
+  priv mut history : Array[HistoryRecord]
   /// 具备「现取会话通道」的能力 = 支持续传;续传台账因此才有意义。
   priv can_resume : Bool
   /// 关闭中:此时不再接受新的入站动作(控制端口可能已经收了)。
@@ -121,6 +152,8 @@ pub async fn DirectService::new(
   // 先读索引再落结构体:items 字段不可变(数组本身可变,无需整体替换)
   let index_path = join_path(root, "index.json")
   let loaded_items : Array[DirectItem] = read_index(index_path)
+  let history_path = join_path(root, "history.json")
+  let loaded_history : Array[HistoryRecord] = read_history(history_path)
   let service = {
     messages_dir,
     files_dir,
@@ -128,9 +161,11 @@ pub async fn DirectService::new(
     index_path,
     queue_path: join_path(root, "queue.json"),
     resume_path: join_path(root, "resume.json"),
+    history_path,
     outgoing: Map([]),
     incoming: Map([]),
     items: loaded_items,
+    history: loaded_history,
     can_resume: true,
     closing: false,
     get_transport,
@@ -139,6 +174,7 @@ pub async fn DirectService::new(
   }
   service.load_queue()
   service.load_resume()
+  service.purge_history()
   service
 }
 
@@ -198,6 +234,62 @@ fn join_path(a : String, b : String) -> String {
   } else {
     "\{a}/\{b}"
   }
+}
+
+///|
+/// 出站终态 → 一条历史。字段装配收在这里:十几个调用点各写一遍迟早会漂。
+fn history_of_send(
+  out : Outgoing,
+  result : String,
+  error : String?,
+) -> HistoryRecord {
+  let rec : HistoryRecord = {
+    id: out.id,
+    direction: "send",
+    kind: out.kind,
+    name: out.name,
+    size: out.size,
+    peer: out.device_id,
+    created_at: out.created_at,
+    finished_at: out.finished_at.unwrap_or(now_ms()),
+    result,
+    error,
+    save_dir: None,
+    external: None,
+    path: None,
+    batch_id: out.batch_id,
+    deleted_at: None,
+  }
+  rec
+}
+
+///|
+/// 入站文件终态 → 一条历史(另存目录与 external 与 Node 同口径:
+/// saveDir 有值才写 external=true)。
+fn history_of_receive(
+  inc : Incoming,
+  result : String,
+  error : String?,
+  path : String?,
+) -> HistoryRecord {
+  let rec : HistoryRecord = {
+    id: inc.id,
+    direction: "receive",
+    kind: "file",
+    name: Some(inc.name),
+    size: inc.size,
+    peer: inc.from,
+    created_at: inc.created_at,
+    finished_at: now_ms(),
+    result,
+    error,
+    save_dir: inc.save_dir,
+    external: if inc.save_dir is Some(_) { Some(true) } else { None },
+    path,
+    batch_id: inc.batch_id,
+    deleted_at: None,
+  }
+  rec
 }
 
 ///|

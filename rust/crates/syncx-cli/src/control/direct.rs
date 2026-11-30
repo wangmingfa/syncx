@@ -49,6 +49,11 @@ const MAX_RETRIES: u32 = 3;
 const STALL_TIMEOUT_MS: i64 = 30_000;
 const MAX_BUFFERED_CHUNKS: usize = 32;
 const FINISHED_TTL_MS: i64 = 60_000;
+/// 传输历史保留期:从「删除」标记起算 7 天,过期清理(与 Node 同值)。
+/// 未删除的记录不按时间过期,靠 `HISTORY_CAP` 条数兜底。
+const HISTORY_RETENTION_MS: i64 = 7 * 24 * 3600 * 1000;
+/// 历史条数上限(新在前),与 Node 同值。
+const HISTORY_CAP: usize = 2000;
 const RESUME_TTL_MS: i64 = 600_000;
 const QUEUE_TTL_MS: i64 = 24 * 3600 * 1000;
 const MAX_QUEUED: usize = 20;
@@ -310,6 +315,43 @@ struct QueuedRecord {
     external: bool,
 }
 
+/// 一条投送历史(与 Node 的 `inbox/history.json` 同结构、同键序,换后端不丢历史)。
+///
+/// 终态才落笔,文本与文件、收与发同一张表;收件箱删除只填 `deletedAt`,
+/// 过了保留期再清。「落盘失败」这类终态也在这里留痕 —— 接收端 UI 上那张卡会消失,
+/// 历史是事后唯一能对上的现场。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryRecord {
+    id: String,
+    /// "send" | "receive"
+    direction: String,
+    /// "text" | "file"
+    kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    size: u64,
+    /// 对端 deviceId(发送时的 to / 接收时的 from)。
+    peer: String,
+    created_at: i64,
+    finished_at: i64,
+    /// "ok" | "failed" | "canceled"
+    result: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    save_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch_id: Option<String>,
+    /// 用户从收件箱删掉这条的时间;过了保留期记录才真正清掉。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deleted_at: Option<i64>,
+}
+
 /// 跨重启续传台账(与 Node 的 `inbox/resume.json` 同结构、同键序)。
 ///
 /// 两侧后端可能先后接管同一个数据目录,键名必须逐字对齐,否则换后端就丢半截。
@@ -364,6 +406,8 @@ struct State {
     outgoing: HashMap<String, Outgoing>,
     incoming: HashMap<String, Incoming>,
     items: Vec<Item>,
+    /// 投送历史(新在前);启动时顺手清掉过期条目。
+    history: Vec<HistoryRecord>,
     /// 群发共用一份暂存文件:只有最后一笔结束时才能删。
     source_refs: HashMap<PathBuf, usize>,
     /// 每条投送最近一次用的通道(ack 回来时接着 pump)。
@@ -401,6 +445,7 @@ impl DirectService {
             let _ = fs::create_dir_all(dir);
         }
         let items = read_index(&root.join("index.json"));
+        let history = read_history(&root.join("history.json"));
         let service = Arc::new(Self {
             root,
             messages_dir,
@@ -410,6 +455,7 @@ impl DirectService {
                 outgoing: HashMap::new(),
                 incoming: HashMap::new(),
                 items,
+                history,
                 source_refs: HashMap::new(),
                 out_link: HashMap::new(),
                 device_link: HashMap::new(),
@@ -422,6 +468,7 @@ impl DirectService {
         });
         service.load_queue();
         service.load_resume();
+        service.purge_history();
         service
     }
 
@@ -458,6 +505,46 @@ impl DirectService {
             return;
         };
         atomic_write(&path, text.as_bytes());
+    }
+
+    fn save_history(state: &State, root: &Path) {
+        if let Ok(text) = serde_json::to_string_pretty(&state.history) {
+            atomic_write(&root.join("history.json"), text.as_bytes());
+        }
+    }
+
+    /// 记一条终态:同一个 id 只留最后一条(续传/重提议都是同一个 id),
+    /// 新记录在前,条数上限按尾裁。
+    fn push_history(state: &mut State, rec: HistoryRecord) {
+        state.history.retain(|h| h.id != rec.id);
+        state.history.insert(0, rec);
+        state.history.truncate(HISTORY_CAP);
+    }
+
+    /// 过期清理:deletedAt 起算超过保留期才删;未删除的只受条数上限约束。
+    fn purge_history(&self) {
+        let mut state = self.lock();
+        let now = now_ms();
+        let before = state.history.len();
+        state
+            .history
+            .retain(|h| !matches!(h.deleted_at, Some(at) if now - at > HISTORY_RETENTION_MS));
+        if state.history.len() != before {
+            Self::save_history(&state, &self.root);
+        }
+    }
+
+    /// 收件箱删除只打标记:历史里同 id 的那条留到过期。
+    fn mark_history_deleted(&self, id: &str) {
+        let mut state = self.lock();
+        let Some(rec) = state.history.iter_mut().find(|h| h.id == id) else {
+            return;
+        };
+        if rec.deleted_at.is_some() {
+            return;
+        }
+        rec.deleted_at = Some(now_ms());
+        Self::save_history(&state, &self.root);
     }
 
     fn save_queue(&self) {
@@ -889,6 +976,7 @@ impl DirectService {
         if removed.kind == "file" && removed.external != Some(true) {
             let _ = fs::remove_file(&removed.path);
         }
+        self.mark_history_deleted(id);
         self.notify();
         true
     }
@@ -1213,11 +1301,35 @@ impl DirectService {
         let size = out.size;
         let done = out.bytes_done;
         let failure = out.error.clone();
+        let kind = if out.is_text { "text" } else { "file" };
+        let created_at = out.created_at;
+        let batch_id = out.batch_id.clone();
         // 释放暂存文件:群发时只有最后一笔才真正删;external 的用户文件一律不删。
         let path = out.source_path.take();
         let external = out.external;
         Self::release_source_path(&mut state, path, external);
         Self::write_resume(&self.root, &state);
+        Self::push_history(
+            &mut state,
+            HistoryRecord {
+                id: id.to_string(),
+                direction: "send".into(),
+                kind: kind.into(),
+                name: if name.is_empty() { None } else { Some(name.clone()) },
+                size,
+                peer: device.clone(),
+                created_at,
+                finished_at: now,
+                result: if ok { "ok" } else { "failed" }.into(),
+                error: failure.clone(),
+                save_dir: None,
+                external: None,
+                path: None,
+                batch_id,
+                deleted_at: None,
+            },
+        );
+        Self::save_history(&state, &self.root);
         drop(state);
         match failure {
             Some(err) => {
@@ -1233,11 +1345,13 @@ impl DirectService {
 
     fn cancel_outgoing(&self, id: &str, error: &str) {
         let mut state = self.lock();
-        let (path, external, device, name, size) = {
+        let (path, external, device, name, size, was_terminal, kind, created_at, batch_id) = {
             let Some(out) = state.outgoing.get_mut(id) else {
                 return;
             };
             out.file = None;
+            // 已收尾过的条目不再记第二次:历史要的是这次投送的最终结果。
+            let was_terminal = matches!(out.state, OutState::Done | OutState::Failed);
             out.state = OutState::Failed;
             out.error = Some(error.to_string());
             out.finished_at = Some(now_ms());
@@ -1248,11 +1362,38 @@ impl DirectService {
                 out.device_id.clone(),
                 out.name.clone().unwrap_or_default(),
                 out.size,
+                was_terminal,
+                if out.is_text { "text" } else { "file" },
+                out.created_at,
+                out.batch_id.clone(),
             )
         };
         Self::release_source_path(&mut state, path, external);
         let link = state.out_link.get(id).cloned();
         Self::write_resume(&self.root, &state);
+        if !was_terminal {
+            Self::push_history(
+                &mut state,
+                HistoryRecord {
+                    id: id.to_string(),
+                    direction: "send".into(),
+                    kind: kind.into(),
+                    name: if name.is_empty() { None } else { Some(name.clone()) },
+                    size,
+                    peer: device.clone(),
+                    created_at,
+                    finished_at: now_ms(),
+                    result: "failed".into(),
+                    error: Some(error.to_string()),
+                    save_dir: None,
+                    external: None,
+                    path: None,
+                    batch_id,
+                    deleted_at: None,
+                },
+            );
+            Self::save_history(&state, &self.root);
+        }
         drop(state);
         tracing::warn!(id = %id, to = %device, name = %name, size, reason = %error, "直发发送中止");
         if let Some(link) = link {
@@ -1471,9 +1612,37 @@ impl DirectService {
             let tmp = inc.tmp_path.clone();
             let from = inc.from.clone();
             let id = inc.id.clone();
+            let name = inc.name.clone();
+            let size = inc.size;
+            let created_at = inc.created_at;
+            let batch_id = inc.batch_id.clone();
+            let rec_save_dir = inc.save_dir.clone();
             tracing::info!(id = %id, from = %from, name = %inc.name, reason = reason.unwrap_or("对方拒绝了接收"), "直发拒绝接收");
             state.incoming.remove(&id);
             let _ = fs::remove_file(tmp);
+            Self::push_history(
+                &mut state,
+                HistoryRecord {
+                    id: id.clone(),
+                    direction: "receive".into(),
+                    kind: "file".into(),
+                    name: Some(name),
+                    size,
+                    peer: from,
+                    created_at,
+                    finished_at: now_ms(),
+                    result: "canceled".into(),
+                    error: Some(reason.unwrap_or("对方拒绝了接收").to_string()),
+                    save_dir: rec_save_dir
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().to_string()),
+                    external: if rec_save_dir.is_some() { Some(true) } else { None },
+                    path: None,
+                    batch_id,
+                    deleted_at: None,
+                },
+            );
+            Self::save_history(&state, &self.root);
             drop(state);
             send_control(
                 link,
@@ -1489,7 +1658,6 @@ impl DirectService {
                     runtime: None,
                 },
             );
-            let _ = from;
             self.notify();
             return true;
         }
@@ -1500,9 +1668,36 @@ impl DirectService {
             if free < need {
                 let tmp_path = inc.tmp_path.clone();
                 let id = inc.id.clone();
+                let from = inc.from.clone();
+                let name = inc.name.clone();
+                let size = inc.size;
+                let created_at = inc.created_at;
+                let batch_id = inc.batch_id.clone();
+                let rec_save_dir = save_dir.map(|p| p.to_string_lossy().to_string());
                 tracing::warn!(id = %id, name = %inc.name, free, need, "直发确认接收被拒:磁盘不足");
                 state.incoming.remove(&id);
                 let _ = fs::remove_file(&tmp_path);
+                Self::push_history(
+                    &mut state,
+                    HistoryRecord {
+                        id: id.clone(),
+                        direction: "receive".into(),
+                        kind: "file".into(),
+                        name: Some(name),
+                        size,
+                        peer: from,
+                        created_at,
+                        finished_at: now_ms(),
+                        result: "failed".into(),
+                        error: Some("本机磁盘可用空间不足".into()),
+                        save_dir: rec_save_dir.clone(),
+                        external: if rec_save_dir.is_some() { Some(true) } else { None },
+                        path: None,
+                        batch_id,
+                        deleted_at: None,
+                    },
+                );
+                Self::save_history(&state, &self.root);
                 drop(state);
                 send_control(
                     link,
@@ -1540,18 +1735,46 @@ impl DirectService {
             Err(e) => {
                 let from = inc.from.clone();
                 let id = inc.id.clone();
+                let name = inc.name.clone();
+                let size = inc.size;
+                let created_at = inc.created_at;
+                let batch_id = inc.batch_id.clone();
+                let rec_save_dir = inc.save_dir.clone();
+                let err_text = format!("创建临时文件失败:{e}");
                 tracing::warn!(id = %id, name = %inc.name, tmp = %tmp_path.display(), tail = %err_tail(&e), "直发创建临时文件失败");
                 state.incoming.remove(&id);
                 let _ = fs::remove_file(&tmp_path);
+                Self::push_history(
+                    &mut state,
+                    HistoryRecord {
+                        id: id.clone(),
+                        direction: "receive".into(),
+                        kind: "file".into(),
+                        name: Some(name),
+                        size,
+                        peer: from,
+                        created_at,
+                        finished_at: now_ms(),
+                        result: "failed".into(),
+                        error: Some(err_text.clone()),
+                        save_dir: rec_save_dir
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().to_string()),
+                        external: if rec_save_dir.is_some() { Some(true) } else { None },
+                        path: None,
+                        batch_id,
+                        deleted_at: None,
+                    },
+                );
+                Self::save_history(&state, &self.root);
                 drop(state);
-                let _ = from;
                 send_control(
                     link,
                     ControlMessage::DirectResult {
                         id,
                         from_device_id: String::new(),
                         ok: false,
-                        error: Some(format!("创建临时文件失败:{e}")),
+                        error: Some(err_text),
                         version: None,
                         hostname: None,
                         platform: None,
@@ -1672,7 +1895,35 @@ impl DirectService {
         out.finished_at = Some(now_ms());
         let path = out.source_path.take();
         let external = out.external;
+        let kind = if out.is_text { "text" } else { "file" };
+        let name = out.name.clone().unwrap_or_default();
+        let size = out.size;
+        let device = out.device_id.clone();
+        let created_at = out.created_at;
+        let finished_at = out.finished_at.unwrap_or_else(now_ms);
+        let batch_id = out.batch_id.clone();
         Self::release_source_path(&mut state, path, external);
+        Self::push_history(
+            &mut state,
+            HistoryRecord {
+                id: id.to_string(),
+                direction: "send".into(),
+                kind: kind.into(),
+                name: if name.is_empty() { None } else { Some(name) },
+                size,
+                peer: device,
+                created_at,
+                finished_at,
+                result: "canceled".into(),
+                error: None,
+                save_dir: None,
+                external: None,
+                path: None,
+                batch_id,
+                deleted_at: None,
+            },
+        );
+        Self::save_history(&state, &self.root);
         drop(state);
         self.save_queue();
         self.notify();
@@ -1772,10 +2023,38 @@ impl DirectService {
             if let Some(error) = write_error {
                 let from = inc.from.clone();
                 let id = inc.id.clone();
+                let name = inc.name.clone();
                 let tmp = inc.tmp_path.clone();
+                let size = inc.size;
+                let created_at = inc.created_at;
+                let batch_id = inc.batch_id.clone();
+                let rec_save_dir = inc.save_dir.clone();
                 tracing::warn!(id = %id, name = %inc.name, bytes_done = inc.bytes_done, tmp = %tmp.display(), %error, "直发写入失败");
                 state.incoming.remove(&id);
                 let _ = fs::remove_file(tmp);
+                Self::push_history(
+                    &mut state,
+                    HistoryRecord {
+                        id: id.clone(),
+                        direction: "receive".into(),
+                        kind: "file".into(),
+                        name: Some(name),
+                        size,
+                        peer: from.clone(),
+                        created_at,
+                        finished_at: now_ms(),
+                        result: "failed".into(),
+                        error: Some(error.clone()),
+                        save_dir: rec_save_dir
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().to_string()),
+                        external: if rec_save_dir.is_some() { Some(true) } else { None },
+                        path: None,
+                        batch_id,
+                        deleted_at: None,
+                    },
+                );
+                Self::save_history(&state, &self.root);
                 (false, None, Some((from, id, error)), None)
             } else if inc.bytes_done != inc.size {
                 (false, Some(inc.next_seq), None, None)
@@ -1799,14 +2078,42 @@ impl DirectService {
                 let item_id = inc.id.clone();
                 let size = inc.size;
                 let created_at = inc.created_at;
+                let batch_id = inc.batch_id.clone();
+                let rec_save_dir = inc.save_dir.clone();
                 state.incoming.remove(&item_id);
+                let rec_save_dir = rec_save_dir
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string());
+                let rec_external = if rec_save_dir.is_some() { Some(true) } else { None };
                 if actual != expected {
                     tracing::warn!(id = %item_id, name = %name, size, "直发文件校验失败");
                     let _ = fs::remove_file(&tmp_path);
+                    let error = "文件校验失败(sha256 不一致)".to_string();
+                    Self::push_history(
+                        &mut state,
+                        HistoryRecord {
+                            id: item_id.clone(),
+                            direction: "receive".into(),
+                            kind: "file".into(),
+                            name: Some(name),
+                            size,
+                            peer: from.clone(),
+                            created_at,
+                            finished_at: now_ms(),
+                            result: "failed".into(),
+                            error: Some(error.clone()),
+                            save_dir: rec_save_dir,
+                            external: rec_external,
+                            path: None,
+                            batch_id,
+                            deleted_at: None,
+                        },
+                    );
+                    Self::save_history(&state, &self.root);
                     (
                         false,
                         None,
-                        Some((from, item_id, "文件校验失败(sha256 不一致)".to_string())),
+                        Some((from, item_id, error)),
                         None,
                     )
                 } else {
@@ -1820,22 +2127,65 @@ impl DirectService {
                                     created_at,
                                     size,
                                     path: final_path.to_string_lossy().to_string(),
-                                    name: Some(name),
+                                    name: Some(name.clone()),
                                     sha256: Some(expected),
                                     preview: None,
                                     external: if external { Some(true) } else { None },
                                 };
                                 state.items.insert(0, item.clone());
                                 Self::save_index(&state, &self.root);
+                                Self::push_history(
+                                    &mut state,
+                                    HistoryRecord {
+                                        id: item_id.clone(),
+                                        direction: "receive".into(),
+                                        kind: "file".into(),
+                                        name: Some(name),
+                                        size,
+                                        peer: from.clone(),
+                                        created_at,
+                                        finished_at: now_ms(),
+                                        result: "ok".into(),
+                                        error: None,
+                                        save_dir: rec_save_dir,
+                                        external: rec_external,
+                                        path: Some(item.path.clone()),
+                                        batch_id,
+                                        deleted_at: None,
+                                    },
+                                );
+                                Self::save_history(&state, &self.root);
                                 (true, None, None, Some((from, item_id, item)))
                             }
                             Err(e) => {
                                 tracing::warn!(id = %item_id, name = %name, size, tmp = %tmp_path.display(), target = %final_path.display(), external, tail = %err_tail(&e), "直发落盘失败");
                                 let _ = fs::remove_file(&tmp_path);
+                                let error = format!("落盘失败:{e}");
+                                Self::push_history(
+                                    &mut state,
+                                    HistoryRecord {
+                                        id: item_id.clone(),
+                                        direction: "receive".into(),
+                                        kind: "file".into(),
+                                        name: Some(name),
+                                        size,
+                                        peer: from.clone(),
+                                        created_at,
+                                        finished_at: now_ms(),
+                                        result: "failed".into(),
+                                        error: Some(error.clone()),
+                                        save_dir: rec_save_dir,
+                                        external: rec_external,
+                                        path: None,
+                                        batch_id,
+                                        deleted_at: None,
+                                    },
+                                );
+                                Self::save_history(&state, &self.root);
                                 (
                                     false,
                                     None,
-                                    Some((from, item_id, format!("落盘失败:{e}"))),
+                                    Some((from, item_id, error)),
                                     None,
                                 )
                             }
@@ -1843,10 +2193,32 @@ impl DirectService {
                         Err(e) => {
                             tracing::warn!(id = %item_id, name = %name, size, dir = %dir.display(), tail = %err_tail(&e), "直发落盘失败:找不到落点");
                             let _ = fs::remove_file(&tmp_path);
+                            let error = format!("落盘失败:{e}");
+                            Self::push_history(
+                                &mut state,
+                                HistoryRecord {
+                                    id: item_id.clone(),
+                                    direction: "receive".into(),
+                                    kind: "file".into(),
+                                    name: Some(name),
+                                    size,
+                                    peer: from.clone(),
+                                    created_at,
+                                    finished_at: now_ms(),
+                                    result: "failed".into(),
+                                    error: Some(error.clone()),
+                                    save_dir: rec_save_dir,
+                                    external: rec_external,
+                                    path: None,
+                                    batch_id,
+                                    deleted_at: None,
+                                },
+                            );
+                            Self::save_history(&state, &self.root);
                             (
                                 false,
                                 None,
-                                Some((from, item_id, format!("落盘失败:{e}"))),
+                                Some((from, item_id, error)),
                                 None,
                             )
                         }
@@ -1937,13 +2309,14 @@ impl DirectService {
                 let preview: String = text.chars().take(120).collect();
                 {
                     let mut state = self.lock();
+                    let created_at = now_ms();
                     state.items.insert(
                         0,
                         Item {
                             kind: "text".into(),
-                            id: item_id,
+                            id: item_id.clone(),
                             from: from.clone(),
-                            created_at: now_ms(),
+                            created_at,
                             size: text.len() as u64,
                             path: path.to_string_lossy().to_string(),
                             name: None,
@@ -1953,6 +2326,27 @@ impl DirectService {
                         },
                     );
                     Self::save_index(&state, &self.root);
+                    Self::push_history(
+                        &mut state,
+                        HistoryRecord {
+                            id: item_id,
+                            direction: "receive".into(),
+                            kind: "text".into(),
+                            name: None,
+                            size: text.len() as u64,
+                            peer: from.clone(),
+                            created_at,
+                            finished_at: created_at,
+                            result: "ok".into(),
+                            error: None,
+                            save_dir: None,
+                            external: None,
+                            path: None,
+                            batch_id: None,
+                            deleted_at: None,
+                        },
+                    );
+                    Self::save_history(&state, &self.root);
                 }
                 send_control(
                     link,
@@ -2478,6 +2872,39 @@ impl DirectService {
                 || (state_kind == InState::Transferring
                     && now - last_progress > STALL_TIMEOUT_MS);
             if expired {
+                let reason = if state_kind == InState::Paused {
+                    "续传超时,半截文件已清理"
+                } else {
+                    "对端长时间无进展,已放弃这半截"
+                };
+                let rec = {
+                    let st = self.lock();
+                    st.incoming.get(&id).map(|inc| HistoryRecord {
+                        id: inc.id.clone(),
+                        direction: "receive".into(),
+                        kind: "file".into(),
+                        name: Some(inc.name.clone()),
+                        size: inc.size,
+                        peer: inc.from.clone(),
+                        created_at: inc.created_at,
+                        finished_at: now,
+                        result: "failed".into(),
+                        error: Some(reason.to_string()),
+                        save_dir: inc
+                            .save_dir
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().to_string()),
+                        external: if inc.save_dir.is_some() { Some(true) } else { None },
+                        path: None,
+                        batch_id: inc.batch_id.clone(),
+                        deleted_at: None,
+                    })
+                };
+                if let Some(rec) = rec {
+                    let mut st = self.lock();
+                    Self::push_history(&mut st, rec);
+                    Self::save_history(&st, &self.root);
+                }
                 if state_kind == InState::Paused {
                     tracing::info!(id = %id, "直发接收半截过期清理");
                 } else {
@@ -2536,6 +2963,7 @@ impl DirectService {
                 self.flush_queued(&device, &link);
             }
         }
+        self.purge_history();
     }
 
     /// daemon 关闭:停止推送。传了一半的传输转暂停(半截留在盘上),其余照旧。
@@ -2694,6 +3122,20 @@ fn read_index(path: &Path) -> Vec<Item> {
     items
         .into_iter()
         .filter(|i| (i.kind == "text" || i.kind == "file") && is_safe_id(&i.id))
+        .collect()
+}
+
+fn read_history(path: &Path) -> Vec<HistoryRecord> {
+    // 单条坏掉只丢那一条(Node readHistory 同口径);整份解析失败才当空历史。
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(&text) else {
+        return Vec::new();
+    };
+    entries
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value::<HistoryRecord>(entry).ok())
         .collect()
 }
 

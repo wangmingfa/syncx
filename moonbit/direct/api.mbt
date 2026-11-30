@@ -164,6 +164,7 @@ pub async fn DirectService::remove(self : DirectService, id : String) -> Bool {
   let item = self.items[idx]
   let _ : DirectItem = self.items.remove(idx)
   self.save_index()
+  self.mark_history_deleted(id)
   match item {
     FileItem(f) =>
       if !f.external {
@@ -811,6 +812,14 @@ async fn DirectService::reply_one(
         runtime=None,
       ),
     ) catch { _ => false }
+    self.record_history(
+      history_of_receive(
+        inc,
+        "canceled",
+        Some(reason.unwrap_or("对方拒绝了接收")),
+        None,
+      ),
+    )
     self.cleanup_incoming(inc)
     return true
   }
@@ -843,6 +852,9 @@ async fn DirectService::reply_one(
             runtime=None,
           ),
         ) catch { _ => false }
+        self.record_history(
+          history_of_receive(inc, "failed", Some("本机磁盘可用空间不足"), None),
+        )
         self.cleanup_incoming(inc)
         return true
       }
@@ -872,6 +884,9 @@ async fn DirectService::reply_one(
           runtime=None,
         ),
       ) catch { _ => false }
+      self.record_history(
+        history_of_receive(inc, "failed", Some("创建临时文件失败:\{e}"), None),
+      )
       self.cleanup_incoming(inc)
       return true
     }
@@ -1070,6 +1085,7 @@ pub async fn DirectService::cancel_queued(self : DirectService, id : String) -> 
   out.error = None
   out.finished_at = Some(now_ms())
   self.release_source(out)
+  self.record_history(history_of_send(out, "canceled", None))
   self.save_queue()
   true
 }
@@ -1224,6 +1240,9 @@ async fn DirectService::timer_tick(self : DirectService) -> Unit {
             Json::number(DIRECT_RESUME_TTL_MS.to_double()),
           ],
         )
+        self.record_history(
+          history_of_receive(inc, "failed", Some("续传超时,半截文件已清理"), None),
+        )
         self.cleanup_incoming(inc)
         continue
       }
@@ -1238,6 +1257,14 @@ async fn DirectService::timer_tick(self : DirectService) -> Unit {
           Json::number(inc.bytes_done.to_double()),
           Json::number(DIRECT_STALL_TIMEOUT_MS.to_double()),
         ],
+      )
+      self.record_history(
+        history_of_receive(
+          inc,
+          "failed",
+          Some("对端长时间无进展,已放弃这半截"),
+          None,
+        ),
       )
       self.cleanup_incoming(inc)
     }
@@ -1276,6 +1303,7 @@ async fn DirectService::timer_tick(self : DirectService) -> Unit {
       None => ()
     }
   }
+  self.purge_history()
 }
 
 ///|
