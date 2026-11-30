@@ -6,7 +6,10 @@
 ///|
 /// 释放一笔投送对暂存文件的引用;只有群发的最后一笔才真正删文件。
 /// external(用户本机路径)的文件只是借来读一遍,还回去即可,绝不删。
-async fn DirectService::release_source(self : DirectService, out : Outgoing) -> Unit {
+async fn DirectService::release_source(
+  self : DirectService,
+  out : Outgoing,
+) -> Unit {
   let path = match out.source_path {
     Some(path) => path
     None => return
@@ -65,6 +68,66 @@ async fn unique_file_path(name : String, dir : String) -> String {
     n += 1
   }
   candidate
+}
+
+///|
+/// 收齐后的最终落点:同卷 rename 是原子的;跨卷(Windows 的 C: → F:、外接盘)
+/// 必然跨设备,退化为「拷贝后删暂存」。拷贝失败要清掉半截目标,别留一个坏文件。
+/// 判断只看 errno 的两个取值 —— POSIX 的 EXDEV(18)与 Windows 的
+/// ERROR_NOT_SAME_DEVICE(17);这两个值在另一平台不可能由 rename 产生
+/// (POSIX 17 = EEXIST、Windows 18 = ERROR_NO_MORE_FILES),所以不必读平台。
+async fn move_into_place(src : String, dest : String) -> Unit {
+  @fs.rename(src, dest) catch {
+    e => {
+      if !is_cross_device_error(e) {
+        raise e
+      }
+      // 拷贝失败要清掉半截目标,别留一个坏文件。
+      errdefer (@fs.remove(dest) catch { _ => () })
+      copy_file_stream(src, dest)
+      // 暂存残留不影响落盘结果;删不掉也就算了。
+      @fs.remove(src) catch {
+        _ => ()
+      }
+    }
+  }
+}
+
+///|
+/// 跨设备 rename 失败?POSIX EXDEV = 18;Windows ERROR_NOT_SAME_DEVICE = 17。
+fn is_cross_device_error(e : Error) -> Bool {
+  match e {
+    @os_error.OSError(errno, ..) => errno == 18 || errno == 17
+    _ => false
+  }
+}
+
+///|
+/// 流式拷贝:1MB 一段,10GB 的文件也不把正文读进内存。目标文件不覆盖。
+/// 出错时 errdefer 关句柄,半截目标由调用方清。
+async fn copy_file_stream(src : String, dest : String) -> Unit {
+  let input = @fs.open(src, mode=ReadOnly)
+  let output = @fs.create(dest, allow_existing=false)
+  errdefer {
+    output.close()
+    input.close()
+  }
+  let piece = 1024 * 1024
+  let mut more = true
+  while more {
+    let chunk : Bytes? = input.read_some(max_len=piece)
+    match chunk {
+      Some(data) =>
+        if data.length() == 0 {
+          more = false
+        } else {
+          output.write(data)
+        }
+      None => more = false
+    }
+  }
+  output.close()
+  input.close()
 }
 
 ///|
@@ -138,7 +201,9 @@ async fn DirectService::cancel_outgoing(
             platform=None,
             runtime=None,
           ),
-        ) catch { _ => false }
+        ) catch {
+          _ => false
+        }
       }
       None => ()
     }
@@ -202,7 +267,10 @@ async fn DirectService::finish_outgoing(
 
 ///|
 /// 入站投送清理:关句柄、丢乱序缓存、删半截文件、摘台账。
-async fn DirectService::cleanup_incoming(self : DirectService, inc : Incoming) -> Unit {
+async fn DirectService::cleanup_incoming(
+  self : DirectService,
+  inc : Incoming,
+) -> Unit {
   @log.debug(
     "直发丢弃入站 id={Id} name={Name} state={State} bytesDone={Bytes} tmp={Tmp}",
     [
@@ -229,7 +297,10 @@ async fn DirectService::cleanup_incoming(self : DirectService, inc : Incoming) -
 ///|
 /// 暂停入站传输:关句柄、留半截文件,等对方重连后从已落盘字节继续。
 /// 指纹对象不能续接:续传时按磁盘上已有的整片字节重建。
-async fn DirectService::pause_incoming(self : DirectService, inc : Incoming) -> Unit {
+async fn DirectService::pause_incoming(
+  self : DirectService,
+  inc : Incoming,
+) -> Unit {
   match inc.fd {
     Some(fd) => {
       fd.close()
@@ -256,7 +327,10 @@ async fn DirectService::pause_incoming(self : DirectService, inc : Incoming) -> 
 
 ///|
 /// 暂停出站传输:关句柄、留暂存文件与已确认片号,等重连后重新提议。
-async fn DirectService::pause_outgoing(self : DirectService, out : Outgoing) -> Unit {
+async fn DirectService::pause_outgoing(
+  self : DirectService,
+  out : Outgoing,
+) -> Unit {
   match out.fd {
     Some(fd) => {
       fd.close()
@@ -293,7 +367,9 @@ async fn rebuild_hash(file : @fs.File, bytes : Int64) -> @core.Sha256? {
     if want > piece.to_int64() {
       want = piece.to_int64()
     }
-    let data = file.read_exactly_at(want.to_int(), position=pos) catch { _ => return None }
+    let data = file.read_exactly_at(want.to_int(), position=pos) catch {
+      _ => return None
+    }
     hash.update(data, 0, data.length())
     pos += data.length().to_int64()
   }
@@ -360,7 +436,9 @@ async fn DirectService::resume_incoming(
       platform=None,
       runtime=None,
     ),
-  ) catch { _ => false }
+  ) catch {
+    _ => false
+  }
   true
 }
 
@@ -442,7 +520,9 @@ async fn DirectService::flush_queued(
             platform=None,
             runtime=None,
           ),
-        ) catch { _ => false }
+        ) catch {
+          _ => false
+        }
       _ => (tx.control)(offer_message(out)) catch { _ => false }
     }
     if !sent {
@@ -459,7 +539,10 @@ async fn DirectService::flush_queued(
 ///|
 /// 新入队前的头寸检查:条数与总字节数都要留余量,别把暂存区当仓库用。
 /// 返回 None = 有余位;Some(文案) = 满,HTTP 层直接下发。
-fn DirectService::check_queue_room(self : DirectService, extra_bytes : Int64) -> String? {
+fn DirectService::check_queue_room(
+  self : DirectService,
+  extra_bytes : Int64,
+) -> String? {
   let mut count = 0
   let mut bytes : Int64 = 0L
   for _, o in self.outgoing {
@@ -471,7 +554,9 @@ fn DirectService::check_queue_room(self : DirectService, extra_bytes : Int64) ->
     }
   }
   if count >= DIRECT_MAX_QUEUED {
-    return Some("离线排队已满(\{DIRECT_MAX_QUEUED} 条),请等设备上线或先取消一些")
+    return Some(
+      "离线排队已满(\{DIRECT_MAX_QUEUED} 条),请等设备上线或先取消一些",
+    )
   }
   if bytes + extra_bytes > DIRECT_QUEUE_MAX_BYTES {
     return Some(
@@ -501,25 +586,37 @@ async fn DirectService::pump(
     out.next_seq += 1
     // 最后一片可能短于整片:按 size 算出确切长度,读不到即文件被动过
     let remaining = out.size - seq * DIRECT_CHUNK_BYTES
-    let len = if remaining < DIRECT_CHUNK_BYTES { remaining } else { DIRECT_CHUNK_BYTES }
+    let len = if remaining < DIRECT_CHUNK_BYTES {
+      remaining
+    } else {
+      DIRECT_CHUNK_BYTES
+    }
     if len <= 0L {
-      self.cancel_outgoing(out, "待发文件在传输中被改动,已中止", Some(tx))
+      self.cancel_outgoing(
+        out,
+        "待发文件在传输中被改动,已中止",
+        Some(tx),
+      )
       return
     }
-    let data = fd.read_exactly_at(len.to_int(), position=seq * DIRECT_CHUNK_BYTES) catch {
+    let data = fd.read_exactly_at(
+      len.to_int(),
+      position=seq * DIRECT_CHUNK_BYTES,
+    ) catch {
       e => {
         self.cancel_outgoing(out, "读取待发文件失败:\{e}", Some(tx))
         return
       }
     }
     if data.length().to_int64() != len {
-      self.cancel_outgoing(out, "待发文件在传输中被改动,已中止", Some(tx))
+      self.cancel_outgoing(
+        out,
+        "待发文件在传输中被改动,已中止",
+        Some(tx),
+      )
       return
     }
-    out.inflight.set(
-      seq,
-      { body: data, sent_at: now_ms(), attempts: 1 },
-    )
+    out.inflight.set(seq, { body: data, sent_at: now_ms(), attempts: 1, })
     let sent = (tx.chunk)(out.id, seq, data) catch { _ => false }
     if !sent {
       // 会话刚好断了:有续传能力就留半截等重连,否则按旧的快速失败。
@@ -567,7 +664,12 @@ async fn DirectService::write_sequential(
           ],
         )
         self.record_history(
-          history_of_receive(inc, "failed", Some("本机写入失败:\{e}"), None),
+          history_of_receive(
+            inc,
+            "failed",
+            Some("本机写入失败:\{e}"),
+            None,
+          ),
         )
         let _ = (tx.control)(
           @net.ControlMessage::DirectCancel(
@@ -579,7 +681,9 @@ async fn DirectService::write_sequential(
             platform=None,
             runtime=None,
           ),
-        ) catch { _ => false }
+        ) catch {
+          _ => false
+        }
         self.cleanup_incoming(inc)
         return
       }
@@ -603,7 +707,9 @@ async fn DirectService::write_sequential(
         platform=None,
         runtime=None,
       ),
-    ) catch { _ => false }
+    ) catch {
+      _ => false
+    }
     return
   }
   // 收齐:先关句柄再校验。
@@ -611,14 +717,11 @@ async fn DirectService::write_sequential(
   inc.fd = None
   let digest = hash.hex()
   if digest != inc.sha256 {
-    @log.warn(
-      "直发文件校验失败 id={Id} name={Name} size={Size}",
-      [
-        Json::string(inc.id),
-        Json::string(inc.name),
-        Json::number(inc.size.to_double()),
-      ],
-    )
+    @log.warn("直发文件校验失败 id={Id} name={Name} size={Size}", [
+      Json::string(inc.id),
+      Json::string(inc.name),
+      Json::number(inc.size.to_double()),
+    ])
     self.record_history(
       history_of_receive(
         inc,
@@ -638,12 +741,17 @@ async fn DirectService::write_sequential(
         platform=None,
         runtime=None,
       ),
-    ) catch { _ => false }
+    ) catch {
+      _ => false
+    }
     self.cleanup_incoming(inc)
     return
   }
-  let final_path = unique_file_path(inc.name, inc.save_dir.unwrap_or(self.files_dir))
-  @fs.rename(inc.tmp_path, final_path) catch {
+  let final_path = unique_file_path(
+    inc.name,
+    inc.save_dir.unwrap_or(self.files_dir),
+  )
+  move_into_place(inc.tmp_path, final_path) catch {
     e => {
       @log.warn(
         "直发落盘失败 id={Id} name={Name} size={Size} tmp={Tmp} final={Final} saveDir={SaveDir} error=\{e}",
@@ -670,7 +778,9 @@ async fn DirectService::write_sequential(
           platform=None,
           runtime=None,
         ),
-      ) catch { _ => false }
+      ) catch {
+        _ => false
+      }
       self.cleanup_incoming(inc)
       return
     }
@@ -696,8 +806,7 @@ async fn DirectService::write_sequential(
       sha256: inc.sha256,
       path: final_path,
       // 另存到用户目录时收件箱只留回执;删回执绝不删用户盘上的真实文件。
-      // MoonBit 恒落收件箱,external 恒 false。
-      external: false,
+      external: inc.save_dir is Some(_),
     }),
   )
   self.save_index()
@@ -714,20 +823,28 @@ async fn DirectService::write_sequential(
       platform=None,
       runtime=None,
     ),
-  ) catch { _ => false }
+  ) catch {
+    _ => false
+  }
 }
 
 ///|
 /// 收一条文本进收件箱(Node addTextItem 同口径:文件名 + 预览 + 正文落盘)。
 /// 落盘失败返回 None,调用方不回执 —— 发送方会按超时判失败。
-async fn DirectService::add_text_item(self : DirectService, from : String, text : String) -> String? {
+async fn DirectService::add_text_item(
+  self : DirectService,
+  from : String,
+  text : String,
+) -> String? {
   let id = match direct_id("dt") {
     Some(id) => id
     None => return None
   }
   let data = @utf8.encode(text)
   let path = join_path(self.messages_dir, "\{id}.txt")
-  @fs.write_file(path, text) catch { _ => return None }
+  @fs.write_file(path, text) catch {
+    _ => return None
+  }
   // 预览取前 120 个字符(Node [...text].slice(0, 120) 同口径)
   let sb = StringBuilder()
   let mut n = 0

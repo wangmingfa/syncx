@@ -3,7 +3,7 @@ using @mocket {trait Responder}
 
 /// 设备间直发的 HTTP 面(ADR-0028):本机浏览器 → 本机 daemon → 已握手 P2P
 /// 会话。语义与 Node `src/api/routes/direct.ts` 逐条对齐;差异(刻意):
-///  - zip 打包与「另存到指定目录」(saveTo)未实现,对应入口回 503 ——
+///  - zip 打包未实现,对应入口回 503 ——
 ///    前端按 `status.direct.zip === true` 决定是否显示打包勾选,不会触发;
 ///  - 上传与下载都走流式(单文件上限 10GB,见 direct 包):
 ///    · `POST /api/direct/file` 由 `stream_direct_upload` 在 ws.mbt 的通用缓冲
@@ -11,13 +11,14 @@ using @mocket {trait Responder}
 ///    · 收件箱正文用 `StreamFileBody` 按 1MB 分块写回,整份不进内存。
 ///    指纹仍是 daemon 边收边算(Node 同口径:LAN HTTP 下前端没有 crypto.subtle,
 ///    指纹本来就归 daemon 管)。
-///  - 「按本机路径发送」(`POST /api/direct/send-path`)需要提权 cookie
-///    `syncx_su`:读任意文件再外发与另存/删除同一条门。它只做流式哈希 +
-///    二次 stat 核对(Node hashSendFile 同口径),绝不删用户的文件。
+///  - 「按本机路径发送」(`POST /api/direct/send-path`)与「另存到指定目录」
+///    (`saveTo`)都需要提权 cookie `syncx_su`:读任意文件再外发、往用户目录
+///    写文件与删除同一条门。send-path 只做流式哈希 + 二次 stat 核对
+///    (Node hashSendFile 同口径),绝不删用户的文件。
 
 ///|
 /// 一次发送最多选 20 台:避免浏览器误点「全选」时把 daemon 打满。
-const DIRECT_MAX_TARGETS : Int = 20
+const DIRECT_MAX_TARGETS : Int32 = 20
 
 ///|
 /// 查询串里的重复键要全部收集(mocket 的 query() 会折叠重名,多设备投送
@@ -57,7 +58,10 @@ fn dedup_targets(values : Array[String]) -> Array[String] {
 
 ///|
 /// 兼容旧的单设备 deviceId 与新的多设备 deviceIds,去重并保持传入顺序。
-fn parse_direct_targets(single : Array[String], many : Array[String]) -> Array[String] {
+fn parse_direct_targets(
+  single : Array[String],
+  many : Array[String],
+) -> Array[String] {
   let all : Array[String] = []
   for value in single {
     all.push(value)
@@ -73,7 +77,10 @@ fn parse_direct_targets(single : Array[String], many : Array[String]) -> Array[S
 async fn dispatch_direct(
   ids : Array[String],
   transport_of : (String) -> @direct.DirectTransport?,
-  send : async (String, @direct.DirectTransport?) -> Result[@direct.DirectSendAck, String],
+  send : async (String, @direct.DirectTransport?) -> Result[
+    @direct.DirectSendAck,
+    String,
+  ],
 ) -> Array[Json] {
   let results : Array[Json] = []
   for device_id in ids {
@@ -159,7 +166,14 @@ async fn dispatch_direct_routes(
   event : @mocket.MocketEvent,
 ) -> &Responder {
   let outcome = try_direct_routes(options, event) catch {
-    _ => Some(json_error(event, @mocket.InternalServerError, "直发请求处理失败"))
+    _ =>
+      Some(
+        json_error(
+          event,
+          @mocket.InternalServerError,
+          "直发请求处理失败",
+        ),
+      )
   }
   match outcome {
     Some(response) => response
@@ -170,12 +184,15 @@ async fn dispatch_direct_routes(
 ///|
 /// 装配层注入的「现取直发通道」闭包(未注入 = 所有设备都按离线处理,
 /// 文本/文件自动进离线队列,send-path 直接被「需要对方在线」拒掉)。
-fn direct_transport_of(options : ApiOptions) -> (String) -> @direct.DirectTransport? {
-  device_id =>
+fn direct_transport_of(
+  options : ApiOptions,
+) -> (String) -> @direct.DirectTransport? {
+  device_id => {
     match options.direct_transport {
       Some(f) => f(device_id)
       None => None
     }
+  }
 }
 
 ///|
@@ -191,11 +208,14 @@ pub async fn try_direct_routes(
   }
   let direct = match options.direct {
     Some(direct) => direct
-    None => {
+    None =>
       return Some(
-        json_error(event, @mocket.ServiceUnavailable, "当前后端不支持设备间直发"),
+        json_error(
+          event,
+          @mocket.ServiceUnavailable,
+          "当前后端不支持设备间直发",
+        ),
       )
-    }
   }
   let transport_of = direct_transport_of(options)
   // GET /api/direct/inbox : 元数据快照(正文不进状态,按需另取)
@@ -207,7 +227,9 @@ pub async fn try_direct_routes(
   if path.has_prefix(inbox_prefix) && path.has_suffix("/content") {
     let middle = path[inbox_prefix.length():path.length() - "/content".length()].to_owned()
     if middle == "" || middle.contains("/") || middle.contains("?") {
-      return Some(json_error(event, @mocket.NotFound, "收件箱条目不存在"))
+      return Some(
+        json_error(event, @mocket.NotFound, "收件箱条目不存在"),
+      )
     }
     match direct.content(middle) {
       Some((item, file_path, size)) => {
@@ -229,9 +251,10 @@ pub async fn try_direct_routes(
         response.headers.set("Cache-Control", "no-store")
         return Some(response.body(StreamFileBody::{ path: file_path, size, }))
       }
-      None => {
-        return Some(json_error(event, @mocket.NotFound, "收件箱条目不存在"))
-      }
+      None =>
+        return Some(
+          json_error(event, @mocket.NotFound, "收件箱条目不存在"),
+        )
     }
   }
   // DELETE /api/direct/inbox/:id
@@ -243,13 +266,15 @@ pub async fn try_direct_routes(
         let response = @mocket.HttpResponse(@mocket.OK).json(ok_true())
         return Some(response)
       }
-      return Some(json_error(event, @mocket.NotFound, "收件箱条目不存在"))
+      return Some(
+        json_error(event, @mocket.NotFound, "收件箱条目不存在"),
+      )
     }
     return Some(json_error(event, @mocket.NotFound, "收件箱条目不存在"))
   }
   // POST /api/direct/reply : 接收方确认/拒绝待确认文件(id 单条 / batchId 整组)
   if path == "/api/direct/reply" {
-    return Some(handle_direct_reply(event, direct, transport_of))
+    return Some(handle_direct_reply(options, event, direct, transport_of))
   }
   // POST /api/direct/cancel : 取消一条仍在排队的投送(设备离线时才有)
   if path == "/api/direct/cancel" {
@@ -268,7 +293,11 @@ pub async fn try_direct_routes(
   // POST /api/direct/zip : 打包投送(MoonBit 未实现,按能力声明 zip:false 回 503)
   if path == "/api/direct/zip" {
     return Some(
-      json_error(event, @mocket.ServiceUnavailable, "当前后端不支持打包投送"),
+      json_error(
+        event,
+        @mocket.ServiceUnavailable,
+        "当前后端不支持打包投送",
+      ),
     )
   }
   None
@@ -276,9 +305,7 @@ pub async fn try_direct_routes(
 
 ///|
 /// 解析 JSON 体并取对象(两条 POST 校验路由共用)。
-async fn direct_json_object(
-  event : @mocket.MocketEvent,
-) -> Map[String, Json]? {
+async fn direct_json_object(event : @mocket.MocketEvent) -> Map[String, Json]? {
   let body = match parse_json_body(event) {
     Some(body) => body
     None => return None
@@ -292,6 +319,7 @@ async fn direct_json_object(
 ///|
 /// POST /api/direct/reply。
 async fn handle_direct_reply(
+  options : ApiOptions,
   event : @mocket.MocketEvent,
   direct : @direct.DirectService,
   transport_of : (String) -> @direct.DirectTransport?,
@@ -299,20 +327,17 @@ async fn handle_direct_reply(
   let parsed = direct_json_object(event) catch { _ => None }
   let obj = match parsed {
     Some(obj) => obj
-    None => {
-      return json_error(event, @mocket.BadRequest, "invalid json body")
-    }
+    None => return json_error(event, @mocket.BadRequest, "invalid json body")
   }
   let accept = match obj.get("accept") {
     Some(True) => true
     Some(False) => false
-    _ => {
+    _ =>
       return json_error(
         event,
         @mocket.BadRequest,
         "需要 id 或 batchId（二者取其一）以及 accept",
       )
-    }
   }
   let id = match obj.get("id") {
     Some(String(raw)) => raw.trim().to_owned()
@@ -330,13 +355,60 @@ async fn handle_direct_reply(
       "需要 id 或 batchId（二者取其一）以及 accept",
     )
   }
-  // 「另存到指定目录」未实现:显式拒绝(与 Node 未注入 directSavePath 同文案口径;
-  // 普通「接收」落 daemon 收件箱,不需要提权)。
-  if obj.get("saveTo") is Some(_) {
-    if !accept {
-      return json_error(event, @mocket.BadRequest, "只有接收文件时才能指定保存目录")
+  // 「另存到指定目录」:普通「接收」落 daemon 收件箱,不需要提权;另存会写
+  // 用户目录,与删除/终端同一条门。顺序与 Node 一致:先看 accept,再过提权,
+  // 再校验类型,最后才解析并校验目录(校验通过才续期)。
+  let mut save_dir : String? = None
+  match obj.get("saveTo") {
+    Some(_) => {
+      if !accept {
+        return json_error(
+          event,
+          @mocket.BadRequest,
+          "只有接收文件时才能指定保存目录",
+        )
+      }
+      let cookie = match event.req.get_cookie(ELEVATE_COOKIE) {
+        Some(cookie) => cookie.value
+        None => ""
+      }
+      let elevated = elevate_ok(
+        cookie,
+        options.control_token,
+        options.auth_file,
+      )
+      if !elevated {
+        return json_error(
+          event,
+          @mocket.Forbidden,
+          "另存到指定目录需要验证:请用控制令牌或密码完成验证",
+        )
+      }
+      let raw = match obj.get("saveTo") {
+        Some(String(raw)) => raw
+        _ =>
+          return json_error(
+            event,
+            @mocket.BadRequest,
+            "保存目录格式不正确",
+          )
+      }
+      let resolved = resolve_direct_save_dir(raw, options.config_file)
+      save_dir = match resolved {
+        Ok(dir) => Some(dir)
+        Err(message) => return json_error(event, @mocket.BadRequest, message)
+      }
+      // 校验通过才续期:失败的请求不该靠错误输入延长提权窗口。
+      let renewed = elevation_cookie_value(
+        options.control_token,
+        options.auth_file,
+      )
+      event.res.headers.set(
+        "Set-Cookie",
+        cookie_header(ELEVATE_COOKIE, renewed, ELEVATE_TTL_MS / 1000L),
+      )
     }
-    return json_error(event, @mocket.ServiceUnavailable, "当前后端不支持另存到指定目录")
+    None => ()
   }
   // 接收动作的回执通道按「这条提议的来源设备」寻址。body 里的 from 优先
   // (快照里给过前端);拿不到就按单条/批次台账里的来源(与 replyBatch 同口径)。
@@ -349,32 +421,42 @@ async fn handle_direct_reply(
   } else {
     match pending_from_of(direct, id, batch_id) {
       Some(from) => from
-      None => {
-        return json_error(event, @mocket.NotFound, "待确认项不存在或已处理")
-      }
+      None =>
+        return json_error(
+          event,
+          @mocket.NotFound,
+          "待确认项不存在或已处理",
+        )
     }
   }
   let tx = match transport_of(from) {
     Some(tx) => tx
-    None => {
-      return json_error(event, @mocket.ServiceUnavailable, "该设备的会话已断开,无法回执")
-    }
+    None =>
+      return json_error(
+        event,
+        @mocket.ServiceUnavailable,
+        "该设备的会话已断开,无法回执",
+      )
   }
   let reason = match obj.get("reason") {
     Some(String(raw)) => Some(raw)
     _ => None
   }
   if batch_id != "" {
-    let count = direct.reply_batch(batch_id, accept, tx, reason~)
+    let count = direct.reply_batch(batch_id, accept, tx, reason~, save_dir~)
     if count > 0 {
       let map : Map[String, Json] = Map([])
       map.set("ok", Json::boolean(true))
       map.set("count", Json::number(count.to_double()))
       return @mocket.HttpResponse(@mocket.OK).json(Json::object(map))
     }
-    return json_error(event, @mocket.NotFound, "该组待确认文件不存在或已处理")
+    return json_error(
+      event,
+      @mocket.NotFound,
+      "该组待确认文件不存在或已处理",
+    )
   }
-  let ok = direct.reply(id, accept, tx, reason~)
+  let ok = direct.reply(id, accept, tx, reason~, save_dir~)
   if ok {
     let map : Map[String, Json] = Map([])
     map.set("ok", Json::boolean(true))
@@ -386,7 +468,11 @@ async fn handle_direct_reply(
 
 ///|
 /// 待确认项的来源设备:单条按 id 查,成组按 batchId 查(快照里的 from 就是它)。
-fn pending_from_of(direct : @direct.DirectService, id : String, batch_id : String) -> String? {
+fn pending_from_of(
+  direct : @direct.DirectService,
+  id : String,
+  batch_id : String,
+) -> String? {
   direct.pending_from(id, batch_id)
 }
 
@@ -399,15 +485,11 @@ async fn handle_direct_cancel(
   let parsed = direct_json_object(event) catch { _ => None }
   let obj = match parsed {
     Some(obj) => obj
-    None => {
-      return json_error(event, @mocket.BadRequest, "invalid json body")
-    }
+    None => return json_error(event, @mocket.BadRequest, "invalid json body")
   }
   let id = match obj.get("id") {
     Some(String(raw)) => raw
-    _ => {
-      return json_error(event, @mocket.BadRequest, "缺少投送 id")
-    }
+    _ => return json_error(event, @mocket.BadRequest, "缺少投送 id")
   }
   let ok = direct.cancel_queued(id)
   if ok {
@@ -430,9 +512,7 @@ async fn handle_direct_text(
   let parsed = direct_json_object(event) catch { _ => None }
   let obj = match parsed {
     Some(obj) => obj
-    None => {
-      return json_error(event, @mocket.BadRequest, "invalid json body")
-    }
+    None => return json_error(event, @mocket.BadRequest, "invalid json body")
   }
   let query = event.req.query
   let text = match obj.get("text") {
@@ -525,7 +605,7 @@ fn encode_attachment_name(name : String) -> String {
 }
 
 ///|
-fn percent_byte(value : Int) -> String {
+fn percent_byte(value : Int32) -> String {
   let digits = "0123456789ABCDEF"
   let hi = match digits.get_char((value >> 4) & 0xF) {
     Some(ch) => ch
@@ -548,7 +628,7 @@ fn is_absolute_path(path : String) -> Bool {
   if path.has_prefix("/") || path.has_prefix("\\\\") {
     return true
   }
-  let head : Array[Int] = []
+  let head : Array[Int32] = []
   for byte in @utf8.encode(path) {
     if head.length() >= 3 {
       break
@@ -603,7 +683,7 @@ fn path_within(path : String, root : String) -> Bool {
 async fn resolve_send_file(
   input : String,
   config_dir : String,
-) -> Result[(String, String, Int64, (Int64, Int)), String] {
+) -> Result[(String, String, Int64, (Int64, Int32)), String] {
   let raw = input.trim().to_owned()
   if raw == "" {
     return Err("需要文件路径")
@@ -612,12 +692,18 @@ async fn resolve_send_file(
     return Err("请填写绝对路径（指 daemon 所在机器）")
   }
   // realpath 一次拿定真实路径:符号链接指到哪儿就发哪儿(Node 同口径)。
-  let real = @fs.realpath(raw) catch { _ => return Err("文件不存在或不可读") }
-  let kind = @fs.kind(real) catch { _ => return Err("文件不存在或不可读") }
+  let real = @fs.realpath(raw) catch {
+    _ => return Err("文件不存在或不可读")
+  }
+  let kind = @fs.kind(real) catch {
+    _ => return Err("文件不存在或不可读")
+  }
   if kind != @fs.FileKind::Regular {
     return Err("只支持普通文件")
   }
-  let size = @fs.file_size(real) catch { _ => return Err("文件不存在或不可读") }
+  let size = @fs.file_size(real) catch {
+    _ => return Err("文件不存在或不可读")
+  }
   if size <= 0L {
     return Err("空文件没有内容可发")
   }
@@ -641,8 +727,13 @@ async fn resolve_send_file(
 ///|
 /// 流式算指纹:10GB 级别不允许把正文读进内存。读到一半变短 = 文件在读取
 /// 过程中被截断,按「发生变化」处理(Node hashSendFile 同口径)。
-async fn hash_file_stream(path : String, size : Int64) -> Result[String, String] {
-  let file = @fs.open(path, mode=ReadOnly) catch { _ => return Err("文件不存在或不可读") }
+async fn hash_file_stream(
+  path : String,
+  size : Int64,
+) -> Result[String, String] {
+  let file = @fs.open(path, mode=ReadOnly) catch {
+    _ => return Err("文件不存在或不可读")
+  }
   let hash = @core.Sha256::new()
   let piece = 1024 * 1024
   let mut read : Int64 = 0L
@@ -726,7 +817,11 @@ async fn handle_direct_send_path(
   }
   let ids = dedup_targets(raw_targets)
   if ids.length() == 0 || ids.length() > DIRECT_MAX_TARGETS {
-    return json_error(event, @mocket.BadRequest, "需要 1 ~ 20 台目标设备")
+    return json_error(
+      event,
+      @mocket.BadRequest,
+      "需要 1 ~ 20 台目标设备",
+    )
   }
   let batch = match obj.get("batch") {
     Some(String(raw)) => raw.trim().to_owned()
@@ -753,9 +848,7 @@ async fn handle_direct_send_path(
   let (seen_secs, seen_nanos) = mtime
   let (after_secs, after_nanos) = @fs.mtime(real) catch { _ => (0L, 0) }
   let after_size = @fs.file_size(real) catch { _ => -1L }
-  if after_secs != seen_secs ||
-    after_nanos != seen_nanos ||
-    after_size != size {
+  if after_secs != seen_secs || after_nanos != seen_nanos || after_size != size {
     return json_error(
       event,
       @mocket.Conflict,
@@ -872,7 +965,9 @@ async fn stage_stream(
         } else if written + data.length().to_int64() > size {
           return Err("uploaded file is larger than declared size")
         } else {
-          file.write(data) catch { _ => return Err("暂存文件写入失败") }
+          file.write(data) catch {
+            _ => return Err("暂存文件写入失败")
+          }
           hash.update(data, 0, data.length())
           written += data.length().to_int64()
         }
@@ -951,15 +1046,15 @@ pub async fn stream_direct_upload(
   }
   if name == "" || size <= 0L || size > @direct.DIRECT_MAX_FILE_BYTES {
     respond_json(
-      conn,
-      400,
-      "文件参数不正确（名字、大小必填，单文件不超过 10 GB）",
+      conn, 400, "文件参数不正确（名字、大小必填，单文件不超过 10 GB）",
     )
     conn.close()
     return
   }
   if ids.length() == 0 || ids.length() > DIRECT_MAX_TARGETS {
-    respond_json(conn, 400, "需要 1 ~ 20 台目标设备及合法的文件参数")
+    respond_json(
+      conn, 400, "需要 1 ~ 20 台目标设备及合法的文件参数",
+    )
     conn.close()
     return
   }
@@ -969,7 +1064,9 @@ pub async fn stream_direct_upload(
     return
   }
   let staging_dir = direct.tmp_dir()
-  @fs.mkdir(staging_dir, recursive=true, allow_exist=true) catch { _ => () }
+  @fs.mkdir(staging_dir, recursive=true, allow_exist=true) catch {
+    _ => ()
+  }
   // 暂存要写满整份文件:先量盘再收,别让浏览器传半小时才 ENOSPC。
   match @direct.free_bytes_at(staging_dir) {
     Some(free) =>
@@ -1005,46 +1102,46 @@ pub async fn stream_direct_upload(
   match staged {
     Err(message) => {
       // 半截暂存没有接管者:自己清掉。
-      @fs.remove(staging) catch { _ => () }
+      @fs.remove(staging) catch {
+        _ => ()
+      }
       respond_json(conn, 400, message)
       // 请求体没读完就报错:连接不能复用,残留字节会被当成下一个请求的开头。
       conn.close()
     }
     Ok(sha256) => {
       let batch_opt = if batch != "" { Some(batch) } else { None }
-      let results = dispatch_direct(
-        ids,
-        direct_transport_of(options),
-        (device_id, tx) => {
-          match
-            direct.send_file(
-              device_id,
-              name,
-              staging,
-              size,
-              sha256,
-              tx,
-              batch_id=batch_opt,
-            ) {
-            Ok(ack) => Ok(ack)
-            Err(message) => Err(message)
-          }
-        },
-      )
+      let results = dispatch_direct(ids, direct_transport_of(options), (
+        device_id,
+        tx,
+      ) => {
+        match
+          direct.send_file(
+            device_id,
+            name,
+            staging,
+            size,
+            sha256,
+            tx,
+            batch_id=batch_opt,
+          ) {
+          Ok(ack) => Ok(ack)
+          Err(message) => Err(message)
+        }
+      })
       // 一笔都没发出去时没有服务接管暂存文件,这里自己清理;
       // 否则由 direct 服务按引用计数在最后一笔结束时删。
       let mut started = false
       for row in results {
         match row {
-          Object(fields) =>
-            if fields.get("id") is Some(_) {
-              started = true
-            }
+          Object(fields) => if fields.get("id") is Some(_) { started = true }
           _ => ()
         }
       }
       if !started {
-        @fs.remove(staging) catch { _ => () }
+        @fs.remove(staging) catch {
+          _ => ()
+        }
       }
       respond_json_body(
         conn,

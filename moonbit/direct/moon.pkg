@@ -5,6 +5,7 @@ import {
   "cc06b/mooncry/lib",
   "moonbitlang/async",
   "moonbitlang/async/fs",
+  "moonbitlang/async/os_error",
   "moonbitlang/core/encoding/utf8",
   "moonbitlang/core/json",
 }

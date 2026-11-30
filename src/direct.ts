@@ -15,7 +15,7 @@
  * 后者由 withSelfInfo 注入,只携带版本/主机名等展示信息。
  */
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import { DISK_GUARD_MIN_FREE_BYTES, freeBytesAt } from './disk.js';
@@ -1005,6 +1005,26 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
     return candidate;
   }
 
+  /**
+   * 收齐后的最终落点:同卷 rename 是原子的;跨卷(Windows 的 C: → F:、外接盘)
+   * 必然 EXDEV,退化为拷贝后删暂存。拷贝失败要清掉半截目标,别留一个坏文件。
+   */
+  function moveIntoPlace(src: string, dest: string): void {
+    try {
+      renameSync(src, dest);
+      return;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EXDEV') throw err;
+    }
+    try {
+      copyFileSync(src, dest);
+    } catch (err) {
+      try { rmSync(dest, { force: true }); } catch { /* 目标可能还没生成 */ }
+      throw err;
+    }
+    try { rmSync(src, { force: true }); } catch { /* 暂存残留不影响落盘结果 */ }
+  }
+
   /** 文件提议(首发与续传重发共用同一条消息,id 不变)。 */
   function offerMessage(out: OutgoingTransfer): DirectControlMessage {
     return {
@@ -1260,7 +1280,7 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
     }
     const finalPath = uniqueFilePath(inc.name, inc.saveDir ?? filesDir);
     try {
-      renameSync(inc.tmpPath, finalPath);
+      moveIntoPlace(inc.tmpPath, finalPath);
     } catch (err) {
       log('warn', `落盘失败 id=${inc.id} name=${inc.name} size=${inc.size} tmp=${inc.tmpPath} final=${finalPath}${errFields(err)}`);
       recordHistory({

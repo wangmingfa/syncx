@@ -58,8 +58,9 @@ struct Incoming {
   sha256 : String
   created_at : Int64
   tmp_path : String
-  /// 接收方在确认时指定的另存目录;None = 落收件箱(MoonBit 恒 None)。
-  save_dir : String?
+  /// 接收方在确认时指定的另存目录;None = 落收件箱。确认接收那一刻才写,
+  /// 拒绝路径不碰用户文件系统;续传与重启都按它继续落点。
+  mut save_dir : String?
   /// 发送方的多文件组号;同一组的待确认项在 UI 里合并成一张卡。
   batch_id : String?
   /// "pending" | "transferring" | "paused"
@@ -139,7 +140,7 @@ pub struct DirectService {
 /// 退出即清理,不落 resume.json。
 pub async fn DirectService::new(
   config_dir : String,
-  get_transport~ : (String) -> DirectTransport? = _ => None
+  get_transport~ : (String) -> DirectTransport? = _ => None,
 ) -> DirectService {
   let root = join_path(config_dir, "inbox")
   let messages_dir = join_path(root, "messages")
@@ -147,7 +148,9 @@ pub async fn DirectService::new(
   let tmp_dir = join_path(root, ".tmp")
   // 目录建不出来先吞掉:真正落地动作会在首次写盘时报错,不在启动时卡死
   for dir in [root, messages_dir, files_dir, tmp_dir] {
-    @fs.mkdir(dir, recursive=true, allow_exist=true) catch { _ => () }
+    @fs.mkdir(dir, recursive=true, allow_exist=true) catch {
+      _ => ()
+    }
   }
   // 先读索引再落结构体:items 字段不可变(数组本身可变,无需整体替换)
   let index_path = join_path(root, "index.json")
@@ -205,10 +208,7 @@ pub fn DirectService::pending_from(
   if batch_id != "" {
     for _, entry in self.incoming {
       match entry.batch_id {
-        Some(current) =>
-          if current == batch_id {
-            return Some(entry.from)
-          }
+        Some(current) => if current == batch_id { return Some(entry.from) }
         None => ()
       }
     }
@@ -284,7 +284,11 @@ fn history_of_receive(
     result,
     error,
     save_dir: inc.save_dir,
-    external: if inc.save_dir is Some(_) { Some(true) } else { None },
+    external: if inc.save_dir is Some(_) {
+      Some(true)
+    } else {
+      None
+    },
     path,
     batch_id: inc.batch_id,
     deleted_at: None,

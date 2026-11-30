@@ -102,7 +102,13 @@ pub fn DirectService::snapshot_json(self : DirectService) -> Json {
     map.set("bytesDone", Json::number(inc.bytes_done.to_double()))
     map.set(
       "state",
-      Json::string(if inc.state == "paused" { "paused" } else { "transferring" }),
+      Json::string(
+        if inc.state == "paused" {
+          "paused"
+        } else {
+          "transferring"
+        },
+      ),
     )
     transfers.push(Json::object(map))
   }
@@ -166,10 +172,7 @@ pub async fn DirectService::remove(self : DirectService, id : String) -> Bool {
   self.save_index()
   self.mark_history_deleted(id)
   match item {
-    FileItem(f) =>
-      if !f.external {
-        remove_quiet(f.path)
-      }
+    FileItem(f) => if !f.external { remove_quiet(f.path) }
     _ => ()
   }
   true
@@ -186,7 +189,9 @@ pub async fn DirectService::send_text(
 ) -> Result[DirectSendAck, String] {
   let len = @utf8.encode(text).length().to_int64()
   if len == 0L || len > DIRECT_MAX_TEXT_BYTES {
-    return Err("文本长度必须在 1 ~ \{DIRECT_MAX_TEXT_BYTES} 字节之间")
+    return Err(
+      "文本长度必须在 1 ~ \{DIRECT_MAX_TEXT_BYTES} 字节之间",
+    )
   }
   match tx {
     None =>
@@ -239,7 +244,7 @@ pub async fn DirectService::send_text(
   }
   self.new_outgoing(out)
   match tx {
-    None => return Ok({ id, queued: true })
+    None => return Ok({ id, queued: true, })
     Some(tx) => {
       let _ = (tx.control)(
         @net.ControlMessage::DirectText(
@@ -252,10 +257,12 @@ pub async fn DirectService::send_text(
           platform=None,
           runtime=None,
         ),
-      ) catch { _ => false }
+      ) catch {
+        _ => false
+      }
     }
   }
-  Ok({ id, queued: false })
+  Ok({ id, queued: false, })
 }
 
 ///|
@@ -276,7 +283,9 @@ pub async fn DirectService::send_file(
   external~ : Bool = false,
 ) -> Result[DirectSendAck, String] {
   if size <= 0L || size > DIRECT_MAX_FILE_BYTES {
-    return Err("文件大小必须在 1 字节 ~ \{fmt_bytes(DIRECT_MAX_FILE_BYTES)} 之间")
+    return Err(
+      "文件大小必须在 1 字节 ~ \{fmt_bytes(DIRECT_MAX_FILE_BYTES)} 之间",
+    )
   }
   if !is_sha256_hex(sha256) {
     return Err("文件指纹格式不正确")
@@ -289,7 +298,9 @@ pub async fn DirectService::send_file(
   // 排队会把整份副本留在暂存区最长 24 小时:大文件只在对方在线时发,
   // 直接报明白原因,别让用户看到含混的「队列已满」。
   if tx is None && size > DIRECT_QUEUE_MAX_BYTES {
-    return Err("超过 \{fmt_bytes(DIRECT_QUEUE_MAX_BYTES)} 的文件需要对方在线才能发送")
+    return Err(
+      "超过 \{fmt_bytes(DIRECT_QUEUE_MAX_BYTES)} 的文件需要对方在线才能发送",
+    )
   }
   match tx {
     None =>
@@ -354,7 +365,7 @@ pub async fn DirectService::send_file(
           Json::string(normalized_batch.unwrap_or("")),
         ],
       )
-      return Ok({ id, queued: true })
+      return Ok({ id, queued: true, })
     }
     Some(tx) => {
       @log.info(
@@ -372,13 +383,16 @@ pub async fn DirectService::send_file(
       let _ = (tx.control)(offer_message(out)) catch { _ => false }
     }
   }
-  Ok({ id, queued: false })
+  Ok({ id, queued: false, })
 }
 
 ///|
 /// 登记一笔新投送:进台账 + 暂存引用计数 + 容量裁剪(排队项不可被挤掉)
 /// + 排队项落盘。
-async fn DirectService::new_outgoing(self : DirectService, out : Outgoing) -> Unit {
+async fn DirectService::new_outgoing(
+  self : DirectService,
+  out : Outgoing,
+) -> Unit {
   self.outgoing.set(out.id, out)
   // external 的路径归用户所有:不登记引用计数,否则最后一笔释放会把它当暂存删掉。
   if !out.external {
@@ -455,14 +469,16 @@ pub async fn DirectService::handle_control(
           platform=None,
           runtime=None,
         ),
-      ) catch { _ => false }
+      ) catch {
+        _ => false
+      }
     }
     DirectFileOffer(id~, name~, size~, sha256~, created_at~, batch_id~, ..) => {
       if !is_safe_id(id) {
         return
       }
       match self.incoming.get(id) {
-        Some(paused) => {
+        Some(paused) =>
           // 同一 id 又来一次 = 对端重连后重新提议:能接着传就静默继续;
           // 接不上就按新提议重来。
           if paused.state == "paused" {
@@ -481,7 +497,6 @@ pub async fn DirectService::handle_control(
           } else {
             return
           }
-        }
         None => ()
       }
       if size <= 0L || size > DIRECT_MAX_FILE_BYTES || !is_sha256_hex(sha256) {
@@ -517,7 +532,9 @@ pub async fn DirectService::handle_control(
             platform=None,
             runtime=None,
           ),
-        ) catch { _ => false }
+        ) catch {
+          _ => false
+        }
         return
       }
       // 单文件已到 10GB 级别:确认收下之前先量盘,别等用户点了「接收」才报 ENOSPC。
@@ -548,7 +565,9 @@ pub async fn DirectService::handle_control(
                 platform=None,
                 runtime=None,
               ),
-            ) catch { _ => false }
+            ) catch {
+              _ => false
+            }
             return
           }
         None => ()
@@ -563,7 +582,11 @@ pub async fn DirectService::handle_control(
         name: safe_file_name(name),
         size,
         sha256,
-        created_at: if created_at > 0L { created_at } else { now_ms() },
+        created_at: if created_at > 0L {
+          created_at
+        } else {
+          now_ms()
+        },
         tmp_path: join_path(self.tmp_dir_path, "in-\{id}"),
         save_dir: None,
         batch_id: normalized_batch,
@@ -599,7 +622,11 @@ pub async fn DirectService::handle_control(
         return
       }
       if !accept {
-        self.finish_outgoing(out, false, Some(reason.unwrap_or("对方拒绝了这次发送")))
+        self.finish_outgoing(
+          out,
+          false,
+          Some(reason.unwrap_or("对方拒绝了这次发送")),
+        )
         return
       }
       if out.fd is Some(_) || out.total_chunks is None {
@@ -636,7 +663,11 @@ pub async fn DirectService::handle_control(
       }
       let file = @fs.open(source_path, mode=ReadOnly) catch {
         e => {
-          self.finish_outgoing(out, false, Some("打开待发文件失败:\{e}"))
+          self.finish_outgoing(
+            out,
+            false,
+            Some("打开待发文件失败:\{e}"),
+          )
           return
         }
       }
@@ -682,15 +713,14 @@ pub async fn DirectService::handle_control(
     }
     DirectCancel(id~, reason~, ..) => {
       match self.incoming.get(id) {
-        Some(inc) =>
-          if inc.from == from {
-            self.cleanup_incoming(inc)
-          }
+        Some(inc) => if inc.from == from { self.cleanup_incoming(inc) }
         None => ()
       }
       match self.outgoing.get(id) {
         Some(out) =>
-          if out.device_id == from && out.state != "done" && out.state != "failed" {
+          if out.device_id == from &&
+            out.state != "done" &&
+            out.state != "failed" {
             self.finish_outgoing(out, false, Some(reason))
           }
         None => ()
@@ -749,7 +779,9 @@ pub async fn DirectService::handle_chunk(
         platform=None,
         runtime=None,
       ),
-    ) catch { _ => false }
+    ) catch {
+      _ => false
+    }
     return
   }
   if inc.received.contains(seq) {
@@ -769,7 +801,9 @@ pub async fn DirectService::handle_chunk(
         platform=None,
         runtime=None,
       ),
-    ) catch { _ => false }
+    ) catch {
+      _ => false
+    }
     return
   }
   inc.received.set(seq, true)
@@ -779,12 +813,14 @@ pub async fn DirectService::handle_chunk(
 
 ///|
 /// 单条待确认项的确认/拒绝。批量入口也走这里 —— 两条路径分叉过一次就很难对齐。
+/// `save_dir` 只在 accept=true 时生效(拒绝路径完全不碰用户文件系统)。
 async fn DirectService::reply_one(
   self : DirectService,
   inc : Incoming,
   accept : Bool,
   tx : DirectTransport,
   reason~ : String? = None,
+  save_dir~ : String? = None,
 ) -> Bool {
   if inc.state != "pending" {
     return false
@@ -811,7 +847,9 @@ async fn DirectService::reply_one(
         platform=None,
         runtime=None,
       ),
-    ) catch { _ => false }
+    ) catch {
+      _ => false
+    }
     self.record_history(
       history_of_receive(
         inc,
@@ -823,6 +861,9 @@ async fn DirectService::reply_one(
     self.cleanup_incoming(inc)
     return true
   }
+  // 只在真正开始接收时记下另存目录:历史里的 saveDir/external 与 Node 同口径,
+  // 续传与重启也按它继续落点。
+  inc.save_dir = save_dir
   // 确认时刻再量一次盘:提议可能已躺了几分钟,期间别的东西可能把盘写满。
   // 与提议时同一条文案;用户点的是「接收」,得按 direct-result 给回执。
   match free_bytes_at(self.tmp_dir_path) {
@@ -851,9 +892,16 @@ async fn DirectService::reply_one(
             platform=None,
             runtime=None,
           ),
-        ) catch { _ => false }
+        ) catch {
+          _ => false
+        }
         self.record_history(
-          history_of_receive(inc, "failed", Some("本机磁盘可用空间不足"), None),
+          history_of_receive(
+            inc,
+            "failed",
+            Some("本机磁盘可用空间不足"),
+            None,
+          ),
         )
         self.cleanup_incoming(inc)
         return true
@@ -862,7 +910,11 @@ async fn DirectService::reply_one(
   }
   inc.state = "transferring"
   inc.last_progress_at = now_ms()
-  let file = @fs.open(inc.tmp_path, mode=WriteOnly, create_mode=CreateOrTruncate) catch {
+  let file = @fs.open(
+    inc.tmp_path,
+    mode=WriteOnly,
+    create_mode=CreateOrTruncate,
+  ) catch {
     e => {
       @log.warn(
         "直发创建临时文件失败 id={Id} name={Name} tmp={Tmp} error=\{e}",
@@ -883,9 +935,16 @@ async fn DirectService::reply_one(
           platform=None,
           runtime=None,
         ),
-      ) catch { _ => false }
+      ) catch {
+        _ => false
+      }
       self.record_history(
-        history_of_receive(inc, "failed", Some("创建临时文件失败:\{e}"), None),
+        history_of_receive(
+          inc,
+          "failed",
+          Some("创建临时文件失败:\{e}"),
+          None,
+        ),
       )
       self.cleanup_incoming(inc)
       return true
@@ -894,8 +953,12 @@ async fn DirectService::reply_one(
   inc.fd = Some(file)
   inc.hash = Some(@core.Sha256::new())
   self.save_resume()
+  let mode = match save_dir {
+    Some(dir) => "mode=另存 target=\{dir}"
+    None => "mode=收件箱"
+  }
   @log.info(
-    "直发确认接收 id={Id} from={From} name={Name} size={Size} mode=收件箱",
+    "直发确认接收 id={Id} from={From} name={Name} size={Size} \{mode}",
     [
       Json::string(inc.id),
       Json::string(inc.from),
@@ -915,7 +978,9 @@ async fn DirectService::reply_one(
       platform=None,
       runtime=None,
     ),
-  ) catch { _ => false }
+  ) catch {
+    _ => false
+  }
   true
 }
 
@@ -928,9 +993,10 @@ pub async fn DirectService::reply(
   accept : Bool,
   tx : DirectTransport,
   reason~ : String? = None,
+  save_dir~ : String? = None,
 ) -> Bool {
   match self.incoming.get(id) {
-    Some(inc) => self.reply_one(inc, accept, tx, reason~)
+    Some(inc) => self.reply_one(inc, accept, tx, reason~, save_dir~)
     None => false
   }
 }
@@ -943,7 +1009,8 @@ pub async fn DirectService::reply_batch(
   accept : Bool,
   tx : DirectTransport,
   reason~ : String? = None,
-) -> Int {
+  save_dir~ : String? = None,
+) -> Int32 {
   if !is_safe_id(batch_id) {
     return 0
   }
@@ -963,14 +1030,16 @@ pub async fn DirectService::reply_batch(
   // 按到达顺序处理:虽然传输会并行,拒绝/接受的先后仍与发送方的选择顺序一致。
   let group : Array[Incoming] = []
   for _, inc in self.incoming {
-    if inc.batch_id == Some(batch_id) && inc.state == "pending" && inc.from == from {
+    if inc.batch_id == Some(batch_id) &&
+      inc.state == "pending" &&
+      inc.from == from {
       group.push(inc)
     }
   }
   group.sort_by(cmp_by_created)
   let mut handled = 0
   for inc in group {
-    if self.reply_one(inc, accept, tx, reason~) {
+    if self.reply_one(inc, accept, tx, reason~, save_dir~) {
       handled += 1
     }
   }
@@ -979,7 +1048,7 @@ pub async fn DirectService::reply_batch(
 
 ///|
 /// created_at 升序的插入比较器(reply_batch 用;条数 ≤ 20,不引排序器)。
-fn cmp_by_created(a : Incoming, b : Incoming) -> Int {
+fn cmp_by_created(a : Incoming, b : Incoming) -> Int32 {
   if a.created_at < b.created_at {
     -1
   } else if a.created_at > b.created_at {
@@ -993,8 +1062,11 @@ fn cmp_by_created(a : Incoming, b : Incoming) -> Int {
 /// 连接掉线:在途传输转为暂停(半截字节保留),等重连续传;无续传能力时
 /// 直接失败。同一设备可能有多条连接:断掉的也许只是备份 —— 现取通道还有
 /// 效就什么都不动,别把健康传输打成暂停。
-pub async fn DirectService::on_peer_offline(self : DirectService, device_id : String) -> Unit {
-  if ((self.get_transport)(device_id)) is Some(_) {
+pub async fn DirectService::on_peer_offline(
+  self : DirectService,
+  device_id : String,
+) -> Unit {
+  if (self.get_transport)(device_id) is Some(_) {
     return
   }
   let incs : Array[Incoming] = []
@@ -1013,7 +1085,9 @@ pub async fn DirectService::on_peer_offline(self : DirectService, device_id : St
   }
   let outs : Array[Outgoing] = []
   for _, out in self.outgoing {
-    if out.device_id == device_id && out.state != "done" && out.state != "failed" {
+    if out.device_id == device_id &&
+      out.state != "done" &&
+      out.state != "failed" {
       outs.push(out)
     }
   }
@@ -1051,7 +1125,11 @@ pub async fn DirectService::on_peer_online(
 ///|
 /// 设备上来了却发不了(版本过旧 / 已不在互信列表):把为它排队的条目立刻
 /// 判失败。不这样做的话,用户要等满 24 小时窗口才收到一句「设备未上线」。
-pub async fn DirectService::fail_queued(self : DirectService, device_id : String, reason : String) -> Unit {
+pub async fn DirectService::fail_queued(
+  self : DirectService,
+  device_id : String,
+  reason : String,
+) -> Unit {
   let outs : Array[Outgoing] = []
   for _, out in self.outgoing {
     if out.device_id == device_id && out.state == "queued" {
@@ -1066,7 +1144,10 @@ pub async fn DirectService::fail_queued(self : DirectService, device_id : String
 ///|
 /// 用户主动取消排队:只对 `queued` 生效,回收暂存文件并从台账里划掉。
 /// 用户主动取消不是「失败」:单独一个终态,UI 才不会把它染成红色错误。
-pub async fn DirectService::cancel_queued(self : DirectService, id : String) -> Bool {
+pub async fn DirectService::cancel_queued(
+  self : DirectService,
+  id : String,
+) -> Bool {
   let out = match self.outgoing.get(id) {
     Some(out) => out
     None => return false
@@ -1171,7 +1252,11 @@ async fn DirectService::timer_tick(self : DirectService) -> Unit {
       // 续传窗口内一直重发提议:对方的会话可能还在握手,早发的会被丢弃。
       let anchor = out.paused_at.unwrap_or(now)
       if now - anchor > DIRECT_RESUME_TTL_MS {
-        self.cancel_outgoing(out, "设备离线时间过长,已中止发送", None)
+        self.cancel_outgoing(
+          out,
+          "设备离线时间过长,已中止发送",
+          None,
+        )
         continue
       }
       let due = out.state != "transferring" &&
@@ -1186,7 +1271,8 @@ async fn DirectService::timer_tick(self : DirectService) -> Unit {
       }
       continue
     }
-    if out.state == "offering" && now - out.offer_sent_at > DIRECT_OFFER_TIMEOUT_MS {
+    if out.state == "offering" &&
+      now - out.offer_sent_at > DIRECT_OFFER_TIMEOUT_MS {
       self.cancel_outgoing(out, "对方未在 2 分钟内确认", None)
       continue
     }
@@ -1241,13 +1327,19 @@ async fn DirectService::timer_tick(self : DirectService) -> Unit {
           ],
         )
         self.record_history(
-          history_of_receive(inc, "failed", Some("续传超时,半截文件已清理"), None),
+          history_of_receive(
+            inc,
+            "failed",
+            Some("续传超时,半截文件已清理"),
+            None,
+          ),
         )
         self.cleanup_incoming(inc)
         continue
       }
     }
-    if inc.state == "transferring" && now - inc.last_progress_at > DIRECT_STALL_TIMEOUT_MS {
+    if inc.state == "transferring" &&
+      now - inc.last_progress_at > DIRECT_STALL_TIMEOUT_MS {
       // 会话还挂着却没进展(对端假死):丢弃半截,等它重连后重新提议。
       @log.warn(
         "直发接收停滞清理 id={Id} name={Name} bytesDone={Bytes} 超时={Timeout}",
@@ -1290,7 +1382,11 @@ async fn DirectService::timer_tick(self : DirectService) -> Unit {
   for out in queued {
     let anchor = out.queued_at.unwrap_or(out.created_at)
     if now - anchor > DIRECT_QUEUE_TTL_MS {
-      self.cancel_outgoing(out, "设备 24 小时内未上线,已取消发送", None)
+      self.cancel_outgoing(
+        out,
+        "设备 24 小时内未上线,已取消发送",
+        None,
+      )
       continue
     }
     let last_probe = self.queued_probe_at.get(out.device_id).unwrap_or(0L)
@@ -1308,7 +1404,11 @@ async fn DirectService::timer_tick(self : DirectService) -> Unit {
 
 ///|
 /// 重发一片:从磁盘重读(内存里的副本可能被上一轮截短)。
-async fn DirectService::resend(self : DirectService, out : Outgoing, seq : Int64) -> Unit {
+async fn DirectService::resend(
+  self : DirectService,
+  out : Outgoing,
+  seq : Int64,
+) -> Unit {
   let slot = match out.inflight.get(seq) {
     Some(slot) => slot
     None => return
@@ -1321,14 +1421,21 @@ async fn DirectService::resend(self : DirectService, out : Outgoing, seq : Int64
     Some(tx) => tx
     None => return
   }
-  let data = fd.read_exactly_at(slot.body.length(), position=seq * DIRECT_CHUNK_BYTES) catch {
+  let data = fd.read_exactly_at(
+    slot.body.length(),
+    position=seq * DIRECT_CHUNK_BYTES,
+  ) catch {
     _ => {
       self.cancel_outgoing(out, "重读待发文件失败", None)
       return
     }
   }
   if data.length() == 0 {
-    self.cancel_outgoing(out, "待发文件在传输中被改动,已中止", None)
+    self.cancel_outgoing(
+      out,
+      "待发文件在传输中被改动,已中止",
+      None,
+    )
     return
   }
   slot.body = data

@@ -5,8 +5,10 @@
 ///  - 这一层不认识 socket:跨设备只经注入的 `DirectTransport`(由 cli 装配层
 ///    用已握手、已加密的会话现取实现);每台设备「有没有活会话」由
 ///    `get_transport` 现查,服务本身不缓存连接状态。
-///  - 落地全在 `<configDir>/inbox/`,**永不写共享目录**,因此不进索引、不产生
-///    版本向量、不会触发同步冲突或 `.sync-conflict` 副本。
+///  - 落地默认在 `<configDir>/inbox/`,**永不写共享目录**,因此不进索引、不产生
+///    版本向量、不会触发同步冲突或 `.sync-conflict` 副本。另存到用户目录
+///    (`saveTo`,接收方指定)走提权门 + 落点校验,同样拒绝共享目录,且只留回执
+///    (external=true),删回执不删用户盘上的真实文件。
 ///  - 文本与文件都走「接收方确认」:文本直接入箱并回执,文件先提议 + 用户
 ///    确认后再分片。
 ///  - 目标设备离线时不报错退场,而是先入队(`inbox/queue.json`),等它上线
@@ -18,8 +20,8 @@
 /// 与 Node 的差异(刻意):
 ///  - 状态推送不做回调:本后端的 WS 状态帧是周期差异驱动(见 api/ws.mbt),
 ///    快照进了 `status_json` 之后状态变化自然被下一拍推给前端,无需 notify。
-///  - zip 打包与「另存到指定目录」(saveTo)未实现,能力按 `zip:false` 申报、
-///    对应路由回 503 —— 不支持的字段诚实不上线,而不是装作支持。
+///  - zip 打包未实现,能力按 `zip:false` 申报、对应路由回 503 ——
+///    不支持的字段诚实不上线,而不是装作支持。
 
 ///|
 /// 单片明文 256KB:与二进制信封的水位相称,重传代价可控。
@@ -63,7 +65,7 @@ const DIRECT_STALL_TIMEOUT_MS : Int64 = 30_000L
 
 ///|
 /// 乱序分片缓存上限(32 片 = 8MB);超出的片丢弃,发送方会重传。
-const MAX_BUFFERED_CHUNKS : Int = 32
+const MAX_BUFFERED_CHUNKS : Int32 = 32
 
 ///|
 /// 已结束的传输记录在快照里保留多久(给 UI 足够时间看到结果)。
@@ -75,7 +77,7 @@ const HISTORY_RETENTION_MS : Int64 = 7L * 24L * 60L * 60L * 1000L
 
 ///|
 /// 历史条数上限(新在前,超出从尾裁):历史是排查现场用的,不是无限账本。
-const HISTORY_CAP : Int = 2000
+const HISTORY_CAP : Int32 = 2000
 
 ///|
 /// 断点续传窗口:链路断开后保留半截文件 / 发送侧暂存这么久,期间对方重连就
@@ -93,7 +95,7 @@ pub const DIRECT_QUEUE_TTL_MS : Int64 = 24L * 60L * 60L * 1000L
 
 ///|
 /// 队列条数上限:防止误点「全选」把几十台离线设备的文件都拖进暂存区。
-pub const DIRECT_MAX_QUEUED : Int = 20
+pub const DIRECT_MAX_QUEUED : Int32 = 20
 
 ///|
 /// 队列文件总量上限(收件箱配额同量级),超出后拒绝新入队。
@@ -105,15 +107,15 @@ const DIRECT_QUEUE_PROBE_MS : Int64 = 5_000L
 
 ///|
 /// 出站投送在快照里保留的条数上限(排队项不可被挤掉,见 new_outgoing)。
-const OUTGOING_CAP : Int = 30
+const OUTGOING_CAP : Int32 = 30
 
 ///|
 /// 会话侧注入的发送口。`control` 返回 false 表示会话刚好断了;`chunk`
 /// 同理(分片走 kind 3 二进制信封)。实现见 cli 装配层,服务不缓存连接;
 /// 闭包签名可抛错 —— 装配层自己把底层 PeerError 收敛成 false。
 pub(all) struct DirectTransport {
-  control : async (@net.ControlMessage) -> Bool raise
-  chunk : async (String, Int64, Bytes) -> Bool raise
+  control : async (@net.ControlMessage) -> Bool
+  chunk : async (String, Int64, Bytes) -> Bool
 }
 
 ///|
@@ -139,7 +141,7 @@ pub(all) struct DirectFileItem {
   sha256 : String
   path : String
   /// true = 接收时选择了「另存到指定目录」:path 指向用户目录,删回执不能删
-  /// 文件(MoonBit 尚未支持另存,恒 false;字段保留与 Node/Rust 状态对齐)。
+  /// 文件(与 Node/Rust 状态对齐;另存时收件箱只留回执)。
   external : Bool
 }
 

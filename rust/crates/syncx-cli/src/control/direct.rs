@@ -6,7 +6,7 @@
 //!  - 文本即时落箱并回 `direct-result`;文件先提议、用户确认后才收字节;
 //!  - 分片 256KB、在途窗口 4、5s 未确认重发、单片最多 3 次、30s 无进展硬超时;
 //!  - 落后片先缓存(上限 32 片),只按 `next_seq` 顺序落盘,重复片只回 ack 不重写;
-//!  - 收齐先关句柄再校验 sha256,通过才原子 rename 进收件箱;
+//!  - 收齐先关句柄再校验 sha256,通过才落盘(同卷原子 rename,跨卷拷贝后删暂存);
 //!  - 目标离线则入队(24h / 20 条 / 512MB),上线自动补发;
 //!  - 链路断开时传过字节的传输转 `paused` 留半截,重连后接收方在 `direct-reply`
 //!    里报 `offset`,发送方从对应片号接着发;
@@ -2118,7 +2118,7 @@ impl DirectService {
                     )
                 } else {
                     match unique_file_path(&dir, &name) {
-                        Ok(final_path) => match fs::rename(&tmp_path, &final_path) {
+                        Ok(final_path) => match move_into_place(&tmp_path, &final_path) {
                             Ok(()) => {
                                 let item = Item {
                                     kind: "file".into(),
@@ -3103,6 +3103,23 @@ fn unique_file_path(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
         n += 1;
     }
     Ok(candidate)
+}
+
+/// 收齐后的最终落点:同卷 rename 原子;跨卷(Windows 的 C: → F:)必然
+/// `CrossesDevices`,退化为拷贝后删暂存。拷贝失败要清掉半截目标。
+fn move_into_place(src: &Path, dest: &Path) -> std::io::Result<()> {
+    match fs::rename(src, dest) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+            if let Err(copy_error) = fs::copy(src, dest) {
+                let _ = fs::remove_file(dest);
+                return Err(copy_error);
+            }
+            let _ = fs::remove_file(src);
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) {

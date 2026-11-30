@@ -3,6 +3,8 @@ package "wangmingfa/syncx/api"
 
 import {
   "moonbitlang/async/aqueue",
+  "moonbitlang/async/http",
+  "moonbitlang/async/io",
   "moonbitlang/core/json",
   "oboard/mocket",
   "wangmingfa/syncx/core",
@@ -12,6 +14,10 @@ import {
 
 // Values
 pub const DEV_UPDATE_REJECT : String = "开发模式下不支持升级功能（运行态为 dev，无单文件运行时可替换）"
+
+pub const ELEVATE_COOKIE : String = "syncx_su"
+
+pub const ELEVATE_TTL_MS : Int64 = 600000
 
 pub const EVENTS_PATH : String = "/api/events"
 
@@ -45,6 +51,12 @@ pub fn derive_password_hash(String, Bytes) -> Bytes
 
 pub fn device_infos_json(@core.Config) -> Array[@json.Json]
 
+pub async fn elevate_ok(String, String, String?) -> Bool
+
+pub fn elevate_secret(String) -> String
+
+pub async fn elevation_cookie_value(String, String?) -> String
+
 pub fn folder_index_hash(String) -> String
 
 pub async fn handle_add_device(ApiOptions, @mocket.MocketEvent) -> &@mocket.Responder
@@ -60,6 +72,10 @@ pub async fn handle_calendar_override(ApiOptions, @mocket.MocketEvent) -> &@mock
 pub async fn handle_delete_empty_dirs(ApiOptions, @mocket.MocketEvent) -> &@mocket.Responder
 
 pub async fn handle_delete_folder_version(ApiOptions, @mocket.MocketEvent) -> &@mocket.Responder
+
+pub async fn handle_elevate_get(ApiOptions, @mocket.MocketEvent) -> &@mocket.Responder
+
+pub async fn handle_elevate_post(ApiOptions, @mocket.MocketEvent) -> &@mocket.Responder
 
 pub async fn handle_folder_git_strip_co_authored(ApiOptions, @mocket.MocketEvent) -> &@mocket.Responder
 
@@ -178,6 +194,8 @@ pub fn sign_session(SessionPayload, String) -> String
 pub fn status_frame(@json.Json) -> String
 
 pub fn status_json(ApiOptions) -> @json.Json
+
+pub async fn stream_direct_upload(ApiOptions, @http.Request, &@io.Reader, @http.ServerConnection) -> Unit
 
 pub fn sync_event_frame(String, @daemon.SyncEventRecord, Int64) -> String
 

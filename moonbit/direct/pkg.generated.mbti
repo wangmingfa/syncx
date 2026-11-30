@@ -9,7 +9,7 @@ import {
 // Values
 pub const DIRECT_CHUNK_BYTES : Int64 = 262144
 
-pub const DIRECT_MAX_FILE_BYTES : Int64 = 104857600
+pub const DIRECT_MAX_FILE_BYTES : Int64 = 10737418240
 
 pub const DIRECT_MAX_QUEUED : Int32 = 20
 
@@ -20,6 +20,12 @@ pub const DIRECT_QUEUE_MAX_BYTES : Int64 = 536870912
 pub const DIRECT_QUEUE_TTL_MS : Int64 = 86400000
 
 pub const DIRECT_RESUME_TTL_MS : Int64 = 600000
+
+pub const DISK_GUARD_MIN_FREE_BYTES : Int64 = 268435456
+
+pub fn fmt_bytes(Int64) -> String
+
+pub fn free_bytes_at(String) -> Int64?
 
 pub fn is_safe_id(String) -> Bool
 
@@ -65,7 +71,7 @@ pub struct DirectService {
 }
 pub async fn DirectService::cancel_queued(Self, String) -> Bool
 pub async fn DirectService::close(Self) -> Unit
-pub async fn DirectService::content(Self, String) -> (DirectItem, Bytes)?
+pub async fn DirectService::content(Self, String) -> (DirectItem, String, Int64)?
 pub async fn DirectService::fail_queued(Self, String, String) -> Unit
 pub async fn DirectService::handle_chunk(Self, Map[String, @json.Json], Bytes, String, DirectTransport) -> Unit
 pub async fn DirectService::handle_control(Self, @net.ControlMessage, String, DirectTransport) -> Unit
@@ -75,10 +81,10 @@ pub async fn DirectService::on_peer_offline(Self, String) -> Unit
 pub async fn DirectService::on_peer_online(Self, String, DirectTransport) -> Unit
 pub fn DirectService::pending_from(Self, String, String) -> String?
 pub async fn DirectService::remove(Self, String) -> Bool
-pub async fn DirectService::reply(Self, String, Bool, DirectTransport, reason? : String?) -> Bool
-pub async fn DirectService::reply_batch(Self, String, Bool, DirectTransport, reason? : String?) -> Int32
+pub async fn DirectService::reply(Self, String, Bool, DirectTransport, reason? : String?, save_dir? : String?) -> Bool
+pub async fn DirectService::reply_batch(Self, String, Bool, DirectTransport, reason? : String?, save_dir? : String?) -> Int32
 pub async fn DirectService::run_timer(Self) -> Unit
-pub async fn DirectService::send_file(Self, String, String, String, Int64, String, DirectTransport?, batch_id? : String?) -> Result[DirectSendAck, String]
+pub async fn DirectService::send_file(Self, String, String, String, Int64, String, DirectTransport?, batch_id? : String?, external? : Bool) -> Result[DirectSendAck, String]
 pub async fn DirectService::send_text(Self, String, String, DirectTransport?) -> Result[DirectSendAck, String]
 pub fn DirectService::snapshot_json(Self) -> @json.Json
 pub fn DirectService::tmp_dir(Self) -> String

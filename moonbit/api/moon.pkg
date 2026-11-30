@@ -27,6 +27,7 @@ import {
   "wangmingfa/syncx/daemon",
   "wangmingfa/syncx/direct",
   "wangmingfa/syncx/net",
+  "moonbitlang/async",
   "moonbitlang/async/fs",
   "moonbitlang/async/http",
   "moonbitlang/async/process",
