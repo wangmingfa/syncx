@@ -73,12 +73,17 @@ function git(repoPath: string, args: string[]): string {
 /** 工作树净断言:syncx 冲突副本(README.sync-conflict-*.md)是冲突处理流程的
  *  合法残留 —— 镜像提交范围收敛后只 stage 通知清单文件,不再被 add -A 吞进镜像
  *  历史,断言时排除这类副本行。 */
+function isCleanExceptConflicts(repoPath: string): boolean {
+  return (
+    git(repoPath, ['status', '--porcelain'])
+      .split('\n')
+      .filter((line) => line.trim() && !line.includes('sync-conflict-'))
+      .join('\n') === ''
+  );
+}
+
 function expectCleanExceptConflicts(repoPath: string): void {
-  const rest = git(repoPath, ['status', '--porcelain'])
-    .split('\n')
-    .filter((line) => line.trim() && !line.includes('sync-conflict-'))
-    .join('\n');
-  expect(rest).toBe('');
+  expect(isCleanExceptConflicts(repoPath)).toBe(true);
 }
 
 function commitAll(repoPath: string, message: string): string {
@@ -214,9 +219,20 @@ describe('git commit sync across a chain A—B—C', () => {
       await waitFor(() => headSubject(b.share) === message);
       await waitFor(() => relayedLines(b) >= 1);
 
-      // 第二跳:B 把**原始通知**中继给 C → C 也落一笔同样信息的提交
-      await waitFor(() => headSubject(c.share) === message);
-      expect(readFileSync(join(c.share, 'x.txt'), 'utf8')).toBe('hello from A');
+      // 第二跳:B 把**原始通知**中继给 C → C 也落一笔同样信息的提交。
+      // 提交头部与文件内容经不同路径到达(通知中继 vs 内容同步),要等都到位
+      // 才算落地;镜像提交瞬间工作树还有未纳入的改动,净断言也一并等齐。
+      await waitFor(() => {
+        try {
+          return (
+            headSubject(c.share) === message &&
+            readFileSync(join(c.share, 'x.txt'), 'utf8') === 'hello from A' &&
+            isCleanExceptConflicts(c.share)
+          );
+        } catch {
+          return false;
+        }
+      });
       expectCleanExceptConflicts(c.share);
 
       // 环路防护:C 提交后会向除来源(A)外的对端(= B)转发,但 B 入队前按原哈希去重,
