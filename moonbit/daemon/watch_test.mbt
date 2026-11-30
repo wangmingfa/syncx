@@ -226,7 +226,11 @@ async test "fsWatch:目录被删后 watcher 失效重建,恢复事件驱动扫�
     @fs.write_file("\{root}/b.txt", "beta", create_mode=CreateOrTruncate)
     // 收敛态:缺席期的周期扫描已把 a.txt 落成墓碑(deleted=1 不计 entries),
     // b.txt 经事件扫描入索引 → entries==1 且墓碑 ≥ 1。中间态可能短暂出现
-    // entries==2(b.txt 先于 a.txt 墓碑被扫到),收敛判定与竞争顺序无关
+    // entries==2(b.txt 先于 a.txt 墓碑被扫到),收敛判定与竞争顺序无关。
+    // 5s 与本文件其余正向收敛断言一致(同一测试内的 rebuild/start 计数是
+    // 10s,正断言普遍 5s):这条要等「事件扫描入索引 + 墓碑落地」两条链路
+    // 同时收敛,是全测试最重的一步,3s 在 CI 慢机(2 核 + 文件并行)下不够
+    // (2026-11-30 MoonBit CI 实测 398/399 通过,仅此条超时)
     assert_true(
       watch_poll(
         () => {
@@ -238,7 +242,7 @@ async test "fsWatch:目录被删后 watcher 失效重建,恢复事件驱动扫�
           }
           false
         },
-        timeout_ms=3_000,
+        timeout_ms=5_000,
       ),
       msg="重建后 b.txt 应经事件扫描入索引,a.txt 应已落墓碑",
     )
