@@ -992,24 +992,26 @@ describe('initial index exchange: fingerprint skip + reconnect log separation', 
       const a = await setupDaemon('a', [{ path: 'doc.txt', content }]);
       const b = await setupDaemon('b', []);
 
-      // 先起 B 再起 A:A 的首轮拨号就能连上,避免「启动期拨号失败」混进断言
-      const bChild = startDaemon(b, [`ws://127.0.0.1:${a.peerPort}`], [a.deviceId]);
-      await waitForDaemonReady(b);
-      startDaemon(a, [`ws://127.0.0.1:${b.peerPort}`], [b.deviceId]);
-      await waitForDaemonReady(a);
+      // 失败时打印双方 daemon 日志:慢机超时无法本地复现,CI 日志是唯一定位手段
+      try {
+        // 先起 B 再起 A:A 的首轮拨号就能连上,避免「启动期拨号失败」混进断言
+        const bChild = startDaemon(b, [`ws://127.0.0.1:${a.peerPort}`], [a.deviceId]);
+        await waitForDaemonReady(b);
+        startDaemon(a, [`ws://127.0.0.1:${b.peerPort}`], [b.deviceId]);
+        await waitForDaemonReady(a);
 
       // 等 B 把文件真正拉下来(首轮:指纹不一致 → request → 全量 → 供块)
-      await waitFor(() => existsSync(join(b.share, 'doc.txt')));
+      await waitFor(() => existsSync(join(b.share, 'doc.txt')), 60_000);
       await waitFor(() => {
         const log = daemonLog(a);
         return log.includes('folder sync list') && daemonLog(b).includes('folder sync list');
-      });
+      }, 60_000);
 
       // 杀掉 B:A 应记「session closed」;随后的重连拨不通,应记「dial to ... failed」
       bChild.kill('SIGTERM');
       await new Promise((r) => bChild.once('exit', () => r(null)));
-      await waitFor(() => daemonLog(a).includes('session closed; reconnecting'));
-      await waitFor(() => /dial to .* failed: .*(ECONNREFUSED|ECONNRESET)/.test(daemonLog(a)));
+      await waitFor(() => daemonLog(a).includes('session closed; reconnecting'), 60_000);
+      await waitFor(() => /dial to .* failed: .*(ECONNREFUSED|ECONNRESET)/.test(daemonLog(a)), 60_000);
 
       // 重启 B(同目录同端口,索引从盘上恢复):两侧索引相等 → 双方都应记「指纹一致跳过」。
       // 等待放宽到 60s:杀 B 后 A 会按退避节奏重连拨不通的地址,B 重启主动拨 A 才建起
@@ -1022,9 +1024,13 @@ describe('initial index exchange: fingerprint skip + reconnect log separation', 
         60_000,
       );
 
-      await stopChildren();
-      rmDir(a.dir);
-      rmDir(b.dir);
+        await stopChildren();
+        rmDir(a.dir);
+        rmDir(b.dir);
+      } catch (error) {
+        dumpLogs(a, b);
+        throw error;
+      }
     },
     120_000,
   );

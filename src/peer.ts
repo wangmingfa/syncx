@@ -498,7 +498,13 @@ export function createSyncPeer(deps: SyncPeerDeps): SyncPeer {
   }
 
   // ---- 初始索引交换(指纹跳过,见 beginInitialIndexExchange) ----
-  const INITIAL_INDEX_FALLBACK_MS = initialIndexFallbackMs ?? 2000;
+  // 默认 2s:等不到对端对指纹的表态(旧版本对端静默忽略 / attach 竞态丢指纹)就照旧发
+  // 全量,不牺牲收敛。集成测试可用 SYNCX_INITIAL_INDEX_FALLBACK_MS 调大 —— 高负载(CI
+  // 文件并行 + CPU 竞争)下指纹→ack 的往返可能超过 2s,按 2s 走兜底就发全量、不记
+  // 「指纹一致跳过」,使「指纹跳过」用例误判超时(2026-11-30 two-daemons 实测,本地用
+  // 50ms 兜底稳定复现同一超时)。生产不注入即 2s,行为不变。
+  const INITIAL_INDEX_FALLBACK_MS =
+    initialIndexFallbackMs ?? (Number(process.env.SYNCX_INITIAL_INDEX_FALLBACK_MS) || 2000);
   let initialExchangeSettled = false;
   let initialFallbackTimer: ReturnType<typeof setTimeout> | undefined;
   let initialExchangeDisposed = false;

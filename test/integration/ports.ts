@@ -71,11 +71,18 @@ export function startLoopbackPeerServer(
  * 同时注入测试加速参数:扫描节奏 250ms、发送租约 1.2s(生产分别是 5s / 15s,
  * 经 SYNCX_SCAN_INTERVAL_MS / SYNCX_SERVE_LEASE_MS 覆盖)。慢测试的时间大头
  * 就是「等下一个 5s 扫描 tick」和「等 15s 租约过期」。
+ *
+ * 另注入初始索引交换的兜底窗口 10s(生产 2s,经 SYNCX_INITIAL_INDEX_FALLBACK_MS):
+ * 集成测试的 daemon 都带指纹能力,指纹→ack 的往返在 CI 慢机(文件并行 + CPU 竞争)上
+ * 可能超过生产 2s —— 按 2s 兜底会走「发全量」而非「指纹一致跳过」,让「指纹跳过」用例
+ * 误判成超时(2026-11-30 two-daemons 实测;本地用 50ms 兜底可稳定复现同一失败)。
+ * 10s 保证慢机上指纹交换仍走跳过路径。生产不注入,不受影响。
  */
 export function cleanDaemonEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {
   const env = { ...process.env };
   delete env.NODE_OPTIONS;
   env.SYNCX_SCAN_INTERVAL_MS = '250';
   env.SYNCX_SERVE_LEASE_MS = '1200';
+  env.SYNCX_INITIAL_INDEX_FALLBACK_MS = '10000';
   return { ...env, ...extra };
 }
