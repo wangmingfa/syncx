@@ -141,6 +141,13 @@ export interface DirectServiceDeps {
    * (测试与其它嵌入方不必提供;提供了才落 `inbox/resume.json` 台账)。
    */
   getTransport?: (deviceId: string) => DirectTransport | undefined;
+  /**
+   * 直发日志出口(接线处接 daemon logger;测试/嵌入方不传就不打)。
+   * 传输在用户点了「接收」之后才真正开始,失败只以 direct-result 回给发送端,
+   * 接收端界面上的传输卡直接消失 —— 日志是接收端唯一的现场,落盘类错误
+   * 必须带上 errno code 与两端的实际路径,否则事后无从复现。
+   */
+  log?: (level: 'debug' | 'info' | 'warn', message: string) => void;
 }
 
 /**
@@ -398,6 +405,19 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
    * 嵌入方(测试)不提供时保持旧语义:掉线即失败、退出即清理,不额外落盘。
    */
   const canResume = !!deps.getTransport;
+  /** 日志出口;每行以 [direct] 打头,便于在 daemon 日志里整段过滤。 */
+  const log = (level: 'debug' | 'info' | 'warn', message: string): void => {
+    deps.log?.(level, `[direct] ${message}`);
+  };
+  /** 错误进日志带上 errno code / syscall:落盘失败只给 message 常常看不出是跨卷还是权限。 */
+  function errFields(err: unknown): string {
+    if (!(err instanceof Error)) return ` error=${String(err)}`;
+    const e = err as NodeJS.ErrnoException;
+    let out = ` error=${e.message}`;
+    if (e.code) out += ` code=${e.code}`;
+    if (e.syscall) out += ` syscall=${e.syscall}`;
+    return out;
+  }
   /** 关闭中:此时不再向状态推送广播(控制端口可能已经收了)。 */
   let closing = false;
   let items: DirectItem[] = readIndex();
@@ -746,6 +766,7 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
       });
     }
     // 丢弃过的条目不要留在文件里,否则下次启动又把它们捞出来判一遍。
+    log('info', `续传台账恢复 outgoing=${outgoing.size} incoming=${incoming.size}`);
     saveResume();
   }
 
@@ -817,6 +838,7 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
     if (tx && out.state === 'failed') {
       sendControl(tx, out.deviceId, { kind: 'direct-cancel', id: out.id, fromDeviceId: '', reason: error });
     }
+    log('warn', `发送中止 id=${out.id} to=${out.deviceId} name=${out.name ?? ''} size=${out.size} reason=${error}`);
     notify();
   }
 
@@ -832,10 +854,12 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
     releaseSource(out);
     saveQueue();
     saveResume();
+    log(ok ? 'info' : 'warn', `发送${ok ? '完成' : '失败'} id=${out.id} to=${out.deviceId} name=${out.name ?? ''} size=${out.size} bytesDone=${out.bytesDone}${ok ? '' : ` error=${out.error ?? ''}`}`);
     notify();
   }
 
   function cleanupIncoming(inc: IncomingTransfer): void {
+    log('debug', `丢弃入站 id=${inc.id} name=${inc.name} state=${inc.state} bytesDone=${inc.bytesDone} tmp=${inc.tmpPath}`);
     if (inc.fd !== undefined) {
       try { closeSync(inc.fd); } catch { /* 已关闭 */ }
       inc.fd = undefined;
@@ -876,6 +900,7 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
 
   /** 暂停入站传输:关句柄、留半截文件,等对方重连后从已落盘字节继续。 */
   function pauseIncoming(inc: IncomingTransfer): void {
+    log('info', `接收暂停 id=${inc.id} from=${inc.from} name=${inc.name} bytesDone=${inc.bytesDone}`);
     if (inc.fd !== undefined) {
       try { closeSync(inc.fd); } catch { /* 已关闭 */ }
       inc.fd = undefined;
@@ -936,6 +961,7 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
     inc.lastProgressAt = Date.now();
     // 已经接上了:从台账里撤掉,别让重启后的自己以为它还停在那儿。
     saveResume();
+    log('info', `续传接上 id=${inc.id} from=${from} name=${inc.name} offset=${offset} size=${inc.size} saveDir=${inc.saveDir ?? ''}`);
     tx.control(from, { kind: 'direct-reply', id: inc.id, fromDeviceId: '', accept: true, offset });
     notify();
     return true;
@@ -1050,6 +1076,7 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
         const written = writeSync(inc.fd, body, 0, body.length, inc.bytesDone);
         if (written !== body.length) throw new Error('short write');
       } catch (err) {
+        log('warn', `写入失败 id=${inc.id} name=${inc.name} bytesDone=${inc.bytesDone} tmp=${inc.tmpPath}${errFields(err)}`);
         tx.control(inc.from, {
           kind: 'direct-cancel',
           id: inc.id,
@@ -1076,6 +1103,7 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
     try { closeSync(inc.fd); } catch { /* 已关闭 */ }
     inc.fd = undefined;
     if (inc.hash.digest('hex') !== inc.sha256) {
+      log('warn', `文件校验失败 id=${inc.id} name=${inc.name} size=${inc.size}`);
       tx.control(inc.from, { kind: 'direct-result', id: inc.id, fromDeviceId: '', ok: false, error: '文件校验失败(sha256 不一致)' });
       cleanupIncoming(inc);
       notify();
@@ -1085,11 +1113,13 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
     try {
       renameSync(inc.tmpPath, finalPath);
     } catch (err) {
+      log('warn', `落盘失败 id=${inc.id} name=${inc.name} size=${inc.size} tmp=${inc.tmpPath} final=${finalPath}${errFields(err)}`);
       tx.control(inc.from, { kind: 'direct-result', id: inc.id, fromDeviceId: '', ok: false, error: `落盘失败:${err instanceof Error ? err.message : String(err)}` });
       cleanupIncoming(inc);
       notify();
       return;
     }
+    log('info', `文件已落盘 id=${inc.id} name=${inc.name} size=${inc.size} mode=${inc.saveDir ? '另存' : '收件箱'} path=${finalPath}`);
     items.unshift({
       kind: 'file',
       id: inc.id,
@@ -1242,12 +1272,14 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
     }
     for (const inc of [...incoming.values()]) {
       if (inc.state === 'paused' && now - (inc.pausedAt ?? now) > DIRECT_RESUME_TTL_MS) {
+        log('info', `接收半截过期 id=${inc.id} name=${inc.name} pausedAt=${inc.pausedAt ?? now} TTL=${DIRECT_RESUME_TTL_MS}`);
         cleanupIncoming(inc);
         notify();
         continue;
       }
       if (inc.state === 'transferring' && now - inc.lastProgressAt > DIRECT_STALL_TIMEOUT_MS) {
         // 会话还挂着却没进展(对端假死):丢弃半截,等它重连后重新提议。
+        log('warn', `接收停滞 id=${inc.id} name=${inc.name} bytesDone=${inc.bytesDone} 超时=${DIRECT_STALL_TIMEOUT_MS}`);
         cleanupIncoming(inc);
         notify();
       }
@@ -1277,6 +1309,7 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
   function replyOne(inc: IncomingTransfer, accept: boolean, tx: DirectTransport, reason?: string, saveDir?: string): boolean {
     if (inc.state !== 'pending') return false;
     if (!accept) {
+      log('info', `拒绝接收 id=${inc.id} from=${inc.from} name=${inc.name} reason=${reason ?? '对方拒绝了接收'}`);
       tx.control(inc.from, { kind: 'direct-reply', id: inc.id, fromDeviceId: '', accept: false, reason: reason ?? '对方拒绝了接收' });
       cleanupIncoming(inc);
       notify();
@@ -1285,6 +1318,7 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
     // 确认时刻再量一次盘:提议可能已躺了几分钟,期间别的东西可能把盘写满。
     const free = freeBytesAt(tmpDir);
     if (free !== undefined && free < inc.size + DISK_GUARD_MIN_FREE_BYTES) {
+      log('warn', `确认接收被拒 id=${inc.id} name=${inc.name} 原因=磁盘不足 free=${free} need=${inc.size + DISK_GUARD_MIN_FREE_BYTES}`);
       tx.control(inc.from, {
         kind: 'direct-result',
         id: inc.id,
@@ -1304,12 +1338,14 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
       inc.fd = openSync(inc.tmpPath, 'w');
       inc.hash = createHash('sha256');
     } catch (err) {
+      log('warn', `创建临时文件失败 id=${inc.id} name=${inc.name} tmp=${inc.tmpPath}${errFields(err)}`);
       tx.control(inc.from, { kind: 'direct-result', id: inc.id, fromDeviceId: '', ok: false, error: `创建临时文件失败:${err instanceof Error ? err.message : String(err)}` });
       cleanupIncoming(inc);
       notify();
       return true;
     }
     saveResume();
+    log('info', `确认接收 id=${inc.id} from=${inc.from} name=${inc.name} size=${inc.size} mode=${saveDir ? `另存 target=${saveDir}` : '收件箱'}`);
     tx.control(inc.from, { kind: 'direct-reply', id: inc.id, fromDeviceId: '', accept: true });
     notify();
     return true;
@@ -1444,8 +1480,12 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
         totalChunks: Math.ceil(file.size / DIRECT_CHUNK_BYTES),
         ...(batchId && isSafeId(batchId) ? { batchId } : {}),
       }, !tx);
-      if (!tx) return { id: out.id, queued: true };
+      if (!tx) {
+        log('info', `发送排队 id=${out.id} to=${deviceId} name=${out.name} size=${file.size} batch=${out.batchId ?? ''}`);
+        return { id: out.id, queued: true };
+      }
       lastTx.set(out.id, tx);
+      log('info', `开始发送 id=${out.id} to=${deviceId} name=${out.name} size=${file.size} batch=${out.batchId ?? ''} source=${file.sourcePath} external=${file.external === true}`);
       sendControl(tx, deviceId, offerMessage(out));
       return { id: out.id, queued: false };
     },
@@ -1474,6 +1514,7 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
             // 同一 id 又来一次 = 对端重连后重新提议:能接着传就静默继续;接不上就按新提议重来。
             if (paused.state === 'paused' && resumeIncoming(paused, message, from, tx)) return;
             if (paused.state !== 'paused') return;
+            log('debug', `续传接不上 id=${message.id} from=${from} 已落盘=${paused.bytesDone} 按新提议重来`);
             cleanupIncoming(paused);
             notify();
           }
@@ -1481,6 +1522,7 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
           if (!/^[a-f0-9]{64}$/.test(message.sha256 ?? '')) return;
           const used = inboxUsedBytes(items);
           if (used + message.size > DIRECT_INBOX_QUOTA_BYTES) {
+            log('warn', `拒收提议 id=${message.id} from=${from} 原因=收件箱空间不足 used=${used} size=${message.size}`);
             tx.control(from, { kind: 'direct-result', id: message.id, fromDeviceId: '', ok: false, error: '本机收件箱空间不足' });
             return;
           }
@@ -1488,6 +1530,7 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
           // statfs 失败(平台不支持)时 freeBytesAt 返回 undefined,此时放行 —— 守卫不能比没有更糟。
           const free = freeBytesAt(tmpDir);
           if (free !== undefined && free < message.size + DISK_GUARD_MIN_FREE_BYTES) {
+            log('warn', `拒收提议 id=${message.id} from=${from} 原因=磁盘不足 free=${free} need=${message.size + DISK_GUARD_MIN_FREE_BYTES}`);
             tx.control(from, {
               kind: 'direct-result',
               id: message.id,
@@ -1515,6 +1558,7 @@ export function createDirectService(deps: DirectServiceDeps): DirectService {
             buffered: new Map(),
             lastProgressAt: Date.now(),
           });
+          log('info', `收到直发提议 id=${message.id} from=${from} name=${safeFileName(message.name ?? '')} size=${message.size} batch=${batchId ?? ''}`);
           notify();
           break;
         }

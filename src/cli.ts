@@ -452,6 +452,8 @@ export async function run(args: ParsedArgs): Promise<void> {
     configDir,
     onChange: () => statusHub.notify(),
     getTransport: (deviceId) => directTransportFor?.(deviceId),
+    // 直发失败只以 direct-result 回给发送端,接收端 UI 看不到错误 —— 这里是它唯一的现场。
+    log: (level, message) => logger[level](message),
   });
   // 浏览器内终端:每个 WS 连接 spawn 一个本机 shell;daemon 关闭时统一收割子进程。
   const terminalHub = createTerminalHub();
