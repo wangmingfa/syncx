@@ -1,6 +1,6 @@
 import { describe, expect, it, afterEach } from 'vitest';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { createWriteStream, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { createWriteStream, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { rmDir } from '../helpers.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -42,7 +42,11 @@ afterEach(async () => {
   await stopChildren();
 });
 
-function waitFor(condition: () => boolean, timeoutMs = 45000): Promise<void> {
+function waitFor(
+  condition: () => boolean,
+  timeoutMs = 45000,
+  label = 'condition',
+): Promise<void> {
   return new Promise((resolve, reject) => {
     const start = Date.now();
     const check = (): void => {
@@ -51,7 +55,7 @@ function waitFor(condition: () => boolean, timeoutMs = 45000): Promise<void> {
         return;
       }
       if (Date.now() - start > timeoutMs) {
-        reject(new Error('timed out waiting for condition'));
+        reject(new Error(`timed out waiting for condition: ${label}`));
         return;
       }
       setTimeout(check, 100);
@@ -179,6 +183,22 @@ function daemonText(node: Node): string {
   return text;
 }
 
+/** 失败时打印三个 daemon 日志:慢机超时无法本地复现,CI 日志是唯一定位手段
+ *  (与 two-daemons.test.ts 的 dumpLogs 同套路)。 */
+function dumpLogs(...nodes: Node[]): void {
+  for (const n of nodes) {
+    console.log(`--- ${n.dir} share:`, readdirSync(n.share));
+    for (const f of ['daemon.out.log', 'daemon.err.log']) {
+      try {
+        console.log(`--- ${n.dir}/${f} ---`);
+        console.log(readFileSync(join(n.dir, f), 'utf8'));
+      } catch {
+        // no log yet
+      }
+    }
+  }
+}
+
 const count = (text: string, re: RegExp): number => (text.match(re) ?? []).length;
 
 /** 本机把提交通知**广播**出去的条数(只统计自己的新提交,镜像提交不该出现在这里)。 */
@@ -200,57 +220,65 @@ describe('git commit sync across a chain A—B—C', () => {
       const b = await setup('b');
       const c = await setup('c');
 
-      // 链式拓扑:A 只认识 B,B 认识两边,C 只认识 B —— A 根本无从直接通知 C
-      start(a, [b.deviceId], [`ws://127.0.0.1:${b.peerPort}`]);
-      await waitFor(() => ready(a));
-      start(b, [a.deviceId, c.deviceId], [`ws://127.0.0.1:${a.peerPort}`, `ws://127.0.0.1:${c.peerPort}`]);
-      await waitFor(() => ready(b));
-      start(c, [b.deviceId], [`ws://127.0.0.1:${b.peerPort}`]);
-      await waitFor(() => ready(c));
-      // 三方各完成首轮扫描(建立基线)与会话对账
-      await new Promise((r) => setTimeout(r, 3_000));
+      try {
+        // 链式拓扑:A 只认识 B,B 认识两边,C 只认识 B —— A 根本无从直接通知 C
+        start(a, [b.deviceId], [`ws://127.0.0.1:${b.peerPort}`]);
+        await waitFor(() => ready(a), 60000, 'ready(a)');
+        start(b, [a.deviceId, c.deviceId], [`ws://127.0.0.1:${a.peerPort}`, `ws://127.0.0.1:${c.peerPort}`]);
+        await waitFor(() => ready(b), 60000, 'ready(b)');
+        start(c, [b.deviceId], [`ws://127.0.0.1:${b.peerPort}`]);
+        await waitFor(() => ready(c), 60000, 'ready(c)');
+        // 三方各完成首轮扫描(建立基线)与会话对账
+        await new Promise((r) => setTimeout(r, 3_000));
 
-      const message = 'feat: 链式提交要能传到最远端';
-      writeFileSync(join(a.share, 'x.txt'), 'hello from A');
-      commitAll(a.share, message);
+        const message = 'feat: 链式提交要能传到最远端';
+        writeFileSync(join(a.share, 'x.txt'), 'hello from A');
+        commitAll(a.share, message);
 
-      // 第一跳:A 广播 → B 镜像提交。日志经管道落盘会比 git 操作慢半拍,
-      // 所以计数类断言一律放到 waitFor 之后,不在这里抢读。
-      await waitFor(() => headSubject(b.share) === message);
-      await waitFor(() => relayedLines(b) >= 1);
+        // 第一跳:A 广播 → B 镜像提交。日志经管道落盘会比 git 操作慢半拍,
+        // 所以计数类断言一律放到 waitFor 之后,不在这里抢读。
+        await waitFor(() => headSubject(b.share) === message, 60000, 'b mirror commit');
+        await waitFor(() => relayedLines(b) >= 1, 60000, 'b relayed');
 
-      // 第二跳:B 把**原始通知**中继给 C → C 也落一笔同样信息的提交。
-      // 提交头部与文件内容经不同路径到达(通知中继 vs 内容同步),要等都到位
-      // 才算落地;镜像提交瞬间工作树还有未纳入的改动,净断言也一并等齐。
-      await waitFor(() => {
-        try {
-          return (
-            headSubject(c.share) === message &&
-            readFileSync(join(c.share, 'x.txt'), 'utf8') === 'hello from A' &&
-            isCleanExceptConflicts(c.share)
-          );
-        } catch {
-          return false;
-        }
-      });
-      expectCleanExceptConflicts(c.share);
+        // 第二跳:B 把**原始通知**中继给 C → C 也落一笔同样信息的提交。
+        // 提交头部与文件内容经不同路径到达(通知中继 vs 内容同步),要等都到位
+        // 才算落地;镜像提交瞬间工作树还有未纳入的改动,净断言也一并等齐。
+        // 120s 预算:这是全测试最重的一步(双跳传播 + 内容同步 + C 镜像提交),
+        // CI 慢机(2 核 + 文件并行 + tsx 冷启动)下本地 4.9s 会被放大一个量级,
+        // 45s 默认不足以覆盖(2026-11-30 publish 实测 51310ms 超时)。
+        await waitFor(() => {
+          try {
+            return (
+              headSubject(c.share) === message &&
+              readFileSync(join(c.share, 'x.txt'), 'utf8') === 'hello from A' &&
+              isCleanExceptConflicts(c.share)
+            );
+          } catch {
+            return false;
+          }
+        }, 120000, 'c landed');
+        expectCleanExceptConflicts(c.share);
 
-      // 环路防护:C 提交后会向除来源(A)外的对端(= B)转发,但 B 入队前按原哈希去重,
-      // 所以两边都到此为止 —— 再等十几轮扫描,三方提交数一律不再增长。
-      const counts = [commitCount(a.share), commitCount(b.share), commitCount(c.share)];
-      await new Promise((r) => setTimeout(r, 5_000));
-      expect([commitCount(a.share), commitCount(b.share), commitCount(c.share)]).toEqual(counts);
-      expect(autoCommitLines(b)).toBe(1);
-      expect(autoCommitLines(c)).toBe(1);
-      expect(relayedLines(b)).toBe(1);
-      // 镜像提交绝不会被当成「本机新提交」再广播出去:整条链只有一笔广播
-      expect(broadcastLines(a)).toBe(1);
-      expect(broadcastLines(b)).toBe(0);
-      expect(broadcastLines(c)).toBe(0);
+        // 环路防护:C 提交后会向除来源(A)外的对端(= B)转发,但 B 入队前按原哈希去重,
+        // 所以两边都到此为止 —— 再等十几轮扫描,三方提交数一律不再增长。
+        const counts = [commitCount(a.share), commitCount(b.share), commitCount(c.share)];
+        await new Promise((r) => setTimeout(r, 5_000));
+        expect([commitCount(a.share), commitCount(b.share), commitCount(c.share)]).toEqual(counts);
+        expect(autoCommitLines(b)).toBe(1);
+        expect(autoCommitLines(c)).toBe(1);
+        expect(relayedLines(b)).toBe(1);
+        // 镜像提交绝不会被当成「本机新提交」再广播出去:整条链只有一笔广播
+        expect(broadcastLines(a)).toBe(1);
+        expect(broadcastLines(b)).toBe(0);
+        expect(broadcastLines(c)).toBe(0);
 
-      await stopChildren();
-      for (const node of [a, b, c]) rmDir(node.dir);
+        await stopChildren();
+        for (const node of [a, b, c]) rmDir(node.dir);
+      } catch (error) {
+        dumpLogs(a, b, c);
+        throw error;
+      }
     },
-    180000,
+    300000,
   );
 });
