@@ -77,7 +77,7 @@ pub async fn dispatch(State(state): State<Arc<AppState>>, request: Request) -> R
         remote: remote_of(&parts.extensions),
     };
 
-    route(&state, ctx)
+    route(&state, ctx).await
 }
 
 /// `ConnectInfo` → 来源地址字符串(登录/分享限流按它计数)。
@@ -96,8 +96,8 @@ fn decode_path(raw: &str) -> String {
         .unwrap_or_else(|_| raw.to_string())
 }
 
-/// 纯分发。测试可以直接构造 [`Ctx`] 调用它,不必起 socket。
-pub fn route(state: &AppState, ctx: Ctx) -> Response {
+/// 异步分发。测试可以直接构造 [`Ctx`] 调用它,不必起 socket。
+pub async fn route(state: &AppState, ctx: Ctx) -> Response {
     // 1. 免认证探活与图标
     if let Some(response) = public::try_pre_auth(state, &ctx) {
         return response;
@@ -141,7 +141,7 @@ pub fn route(state: &AppState, ctx: Ctx) -> Response {
     if let Some(response) = offers::try_routes(state, &ctx) {
         return response;
     }
-    if let Some(response) = direct::try_routes(state, &ctx) {
+    if let Some(response) = direct::try_routes(state, &ctx).await {
         return response;
     }
     if let Some(response) = fleet::try_routes(&ctx) {

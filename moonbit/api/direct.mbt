@@ -27,7 +27,7 @@ fn direct_query_values(query : String, key : String) -> Array[String] {
   for part in query.split("&") {
     let text = part.to_owned()
     let (k, v) = match text.find("=") {
-      Some(idx) => (text[:idx].to_string(), text[idx + 1:].to_string())
+      Some(idx) => (text[:idx].to_owned(), text[idx + 1:].to_owned())
       None => (text, "")
     }
     // 与 Node URLSearchParams 同口径:键值都做 URL 解码(文件名走查询串
@@ -205,7 +205,7 @@ pub async fn try_direct_routes(
   // GET /api/direct/inbox/:id/content : 文本/文件正文(下载用)
   let inbox_prefix = "/api/direct/inbox/"
   if path.has_prefix(inbox_prefix) && path.has_suffix("/content") {
-    let middle = path[inbox_prefix.length():path.length() - "/content".length()].to_string()
+    let middle = path[inbox_prefix.length():path.length() - "/content".length()].to_owned()
     if middle == "" || middle.contains("/") || middle.contains("?") {
       return Some(json_error(event, @mocket.NotFound, "收件箱条目不存在"))
     }
@@ -236,7 +236,7 @@ pub async fn try_direct_routes(
   }
   // DELETE /api/direct/inbox/:id
   if path.has_prefix(inbox_prefix) {
-    let id = path[inbox_prefix.length():].to_string()
+    let id = path[inbox_prefix.length():].to_owned()
     if id != "" && !id.contains("/") && !id.contains("?") {
       let ok = direct.remove(id)
       if ok {
@@ -500,7 +500,7 @@ async fn handle_direct_text(
 /// `A-Za-z0-9-_.~!*`;`'()` 必须转义,否则引号会提前闭合 quoted-string。
 fn encode_attachment_name(name : String) -> String {
   let sb = StringBuilder()
-  for byte in name.to_bytes() {
+  for byte in @utf8.encode(name) {
     let code = byte.to_int()
     let unreserved = (code >= 'a' && code <= 'z') ||
       (code >= 'A' && code <= 'Z') ||
@@ -549,7 +549,7 @@ fn is_absolute_path(path : String) -> Bool {
     return true
   }
   let head : Array[Int] = []
-  for byte in path.to_bytes() {
+  for byte in @utf8.encode(path) {
     if head.length() >= 3 {
       break
     }
@@ -837,7 +837,7 @@ async fn respond_json_body(
 /// 请求目标里的查询串(不含 `?`;没有就是空串)。
 fn query_of(target : String) -> String {
   match target.find("?") {
-    Some(index) => target[index + 1:].to_string()
+    Some(index) => target[index + 1:].to_owned()
     None => ""
   }
 }
@@ -913,7 +913,7 @@ pub async fn stream_direct_upload(
   }
   // 认证门:mocket 的中间件在这条分支上不参与,按同一个函数自己校验。
   let cookie_text = match request.headers.get("cookie") {
-    Some(value) => value.to_owned()
+    Some(value) => value
     None => ""
   }
   let credential = match

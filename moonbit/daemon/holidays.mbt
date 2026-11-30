@@ -275,7 +275,7 @@ async fn HolidayStore::fetch_year(
 fn replace_year_placeholder(template : String, year : Int32) -> String {
   let needle = "{year}"
   let replacement = "\{year}"
-  let out = StringBuilder(size_hint=32)
+  let out = StringBuilder(capacity=32)
   let mut rest : String = template
   let mut changed = false
   for ;; {

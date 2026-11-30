@@ -6,7 +6,6 @@
 ///   - GET  /api/devices :已知设备(knownDevices 透出);
 ///   - POST /api/shutdown:优雅关闭(响应冲出后再走关闭链路)。
 /// 错误文案与 Node/Rust 逐字复制 —— 它们是前端直接展示的字符串。
-using @mocket {trait Responder}
 
 ///|
 /// 丢弃请求体。只用于「不读 body 就短路」的路径(401/404/503):

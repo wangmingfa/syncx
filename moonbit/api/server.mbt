@@ -754,7 +754,7 @@ pub async fn handle_elevate_post(
     _ => ""
   }
   let password = match obj.get("password") {
-    Some(String(raw)) => raw.to_owned()
+    Some(String(raw)) => raw
     _ => ""
   }
   // 控制令牌通道(也是忘记密码时的恢复通道)

@@ -532,7 +532,7 @@ test "status_json:device_infos 快照透传(装配层/增删路由维护)" {
 /// 按本机路径发送 = 显式外泄通道:先解析体(坏 JSON 是 400),再过提权门
 /// (403),之后才是目标 / 批次 / 路径的校验 —— 顺序与 Node/Rust 对齐。
 async test "POST /api/direct/send-path:提权门与校验顺序" {
-  let mut options = test_options()
+  let options = test_options()
   options.direct = Some(
     @direct.DirectService::new("/tmp/syncx-mb-api-sendpath") catch {
       _ => panic()

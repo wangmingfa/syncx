@@ -81,15 +81,15 @@ pub fn partial_paths(target : String) -> PartialPaths {
 pub fn entry_fingerprint(entry : Entry) -> String {
   let buf = @buffer.Buffer()
   buf.write_string_utf8(entry.size.to_string())
-  buf.write_bytes(b"\x00")
+  buf.write_bytesview(b"\x00")
   buf.write_string_utf8(entry.blocks.join(","))
-  buf.write_bytes(b"\x00")
+  buf.write_bytesview(b"\x00")
   let cdh = match entry.cdh {
     Some(hashes) => hashes.join(",")
     None => ""
   }
   buf.write_string_utf8(cdh)
-  buf.write_bytes(b"\x00")
+  buf.write_bytesview(b"\x00")
   let clens = match entry.clens {
     Some(lengths) => {
       let parts : Array[String] = []

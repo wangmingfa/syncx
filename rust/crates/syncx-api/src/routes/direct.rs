@@ -59,7 +59,7 @@ fn parse_targets(ctx: &Ctx) -> Vec<String> {
     ids
 }
 
-pub fn try_routes(state: &AppState, ctx: &Ctx) -> Option<Response> {
+pub async fn try_routes(state: &AppState, ctx: &Ctx) -> Option<Response> {
     let path = ctx.path.as_str();
     if !path.starts_with("/api/direct") {
         return None;
@@ -939,7 +939,7 @@ mod tests {
             post("/api/direct/text", serde_json::json!({ "deviceIds": ["d"], "text": "hi" })),
             post("/api/direct/zip", serde_json::json!({})),
         ] {
-            let response = try_routes(&state, &request).expect("直发域必须接管该路径");
+            let response = try_routes(&state, &request).await.expect("直发域必须接管该路径");
             let (status, body) = body_json(response).await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(error_text(&body), "当前后端不支持设备间直发");
@@ -977,11 +977,11 @@ mod tests {
     }
 
     /// 不属于直发的路径必须原样放行(排在 `files` 之前,很容易误吞前缀)。
-    #[test]
-    fn other_paths_fall_through() {
+    #[tokio::test]
+    async fn other_paths_fall_through() {
         let (state, dir) = temp_state("fallthrough", Some(Arc::new(FakeOps::default())));
-        assert!(try_routes(&state, &get("/api/files")).is_none());
-        assert!(try_routes(&state, &get("/api/directed")).is_none());
+        assert!(try_routes(&state, &get("/api/files")).await.is_none());
+        assert!(try_routes(&state, &get("/api/directed")).await.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -997,7 +997,7 @@ mod tests {
             serde_json::json!({ "batch": "../etc", "deviceIds": ["d"] }),
             serde_json::json!({ "batch": "b1", "deviceIds": [] }),
         ] {
-            let response = try_routes(&state, &post("/api/direct/zip", body)).unwrap();
+            let response = try_routes(&state, &post("/api/direct/zip", body)).await.unwrap();
             let (status, body) = body_json(response).await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
             assert_eq!(error_text(&body), expected);
@@ -1010,6 +1010,7 @@ mod tests {
                 serde_json::json!({ "batch": "b1", "deviceIds": too_many }),
             ),
         )
+        .await
         .unwrap();
         assert_eq!(body_json(response).await.0, StatusCode::BAD_REQUEST);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1027,6 +1028,7 @@ mod tests {
                 serde_json::json!({ "batch": "b-1", "deviceIds": ["A", "A", "B"], "name": "报告" }),
             ),
         )
+        .await
         .unwrap();
         let (status, body) = body_json(response).await;
         assert_eq!(status, StatusCode::OK);
@@ -1040,6 +1042,7 @@ mod tests {
                 serde_json::json!({ "batch": "b-2", "deviceId": "A" }),
             ),
         )
+        .await
         .unwrap();
         assert_eq!(body_json(response).await.0, StatusCode::OK);
         assert_eq!(
@@ -1101,7 +1104,7 @@ mod tests {
             serde_json::json!({ "id": "  ", "accept": true }),
         ] {
             let response = try_routes(&state, &post("/api/direct/reply", body))
-                .expect("直发域必须接管该路径");
+                .await.expect("直发域必须接管该路径");
             let (status, raw) = body_json(response).await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
             assert_eq!(error_text(&raw), expected);
@@ -1123,7 +1126,7 @@ mod tests {
         );
 
         // 未提权:403,且不能落到状态机(否则等于绕过门禁写盘)
-        let response = try_routes(&state, &request).expect("直发域必须接管该路径");
+        let response = try_routes(&state, &request).await.expect("直发域必须接管该路径");
         let (status, body) = body_json(response).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(
@@ -1137,7 +1140,7 @@ mod tests {
         request
             .headers
             .insert(header::COOKIE, cookie.parse().unwrap());
-        let response = try_routes(&state, &request).expect("直发域必须接管该路径");
+        let response = try_routes(&state, &request).await.expect("直发域必须接管该路径");
         let (status, body) = body_json(response).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body.get("count").and_then(Value::as_u64), Some(1));
@@ -1160,7 +1163,7 @@ mod tests {
                 serde_json::json!({ "id": "a", "accept": false, "saveTo": "/tmp/out" }),
             ),
         )
-        .expect("直发域必须接管该路径");
+        .await.expect("直发域必须接管该路径");
         let (status, body) = body_json(response).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(error_text(&body), "只有接收文件时才能指定保存目录");
@@ -1173,7 +1176,7 @@ mod tests {
                 serde_json::json!({ "id": "a", "accept": true, "saveTo": 123 }),
             ),
         )
-        .expect("直发域必须接管该路径");
+        .await.expect("直发域必须接管该路径");
         let (status, body) = body_json(response).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(error_text(&body), "保存目录格式不正确");
@@ -1192,7 +1195,7 @@ mod tests {
                 serde_json::json!({ "batchId": "b1", "accept": true }),
             ),
         )
-        .expect("直发域必须接管该路径");
+        .await.expect("直发域必须接管该路径");
         let (status, body) = body_json(response).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(error_text(&body), "该组待确认文件不存在或已处理");
@@ -1204,7 +1207,7 @@ mod tests {
                 serde_json::json!({ "id": "a1", "accept": true }),
             ),
         )
-        .expect("直发域必须接管该路径");
+        .await.expect("直发域必须接管该路径");
         let (status, body) = body_json(response).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(error_text(&body), "待确认项不存在或已处理");
@@ -1301,7 +1304,7 @@ mod tests {
             serde_json::json!({ "deviceIds": ["d1"], "text": 42 }),
         ] {
             let response =
-                try_routes(&state, &post("/api/direct/text", body)).expect("直发域必须接管该路径");
+                try_routes(&state, &post("/api/direct/text", body)).await.expect("直发域必须接管该路径");
             let (status, raw) = body_json(response).await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
             assert_eq!(error_text(&raw), bad);
@@ -1327,7 +1330,7 @@ mod tests {
         let mut deps_state = state;
         deps_state.deps.ops = Some(ops as Arc<dyn ControlOps>);
         let response = try_routes(&deps_state, &get("/api/direct/inbox/abc/content"))
-            .expect("直发域必须接管该路径");
+            .await.expect("直发域必须接管该路径");
         let (status, headers, bytes) = body_bytes(response).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
@@ -1352,7 +1355,7 @@ mod tests {
         let mut state2 = state;
         state2.deps.ops = Some(ops as Arc<dyn ControlOps>);
         let response = try_routes(&state2, &get("/api/direct/inbox/abc/content"))
-            .expect("直发域必须接管该路径");
+            .await.expect("直发域必须接管该路径");
         let (status, headers, bytes) = body_bytes(response).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
@@ -1376,7 +1379,7 @@ mod tests {
         let (state, dir) = temp_state("missing", Some(Arc::new(FakeOps::default())));
 
         let response =
-            try_routes(&state, &get("/api/direct/inbox/abc/content")).expect("直发域必须接管该路径");
+            try_routes(&state, &get("/api/direct/inbox/abc/content")).await.expect("直发域必须接管该路径");
         let (status, body) = body_json(response).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(error_text(&body), "收件箱条目不存在");
@@ -1385,14 +1388,14 @@ mod tests {
             &state,
             &ctx(Method::DELETE, "/api/direct/inbox/abc", "", Vec::new()),
         )
-        .expect("直发域必须接管该路径");
+        .await.expect("直发域必须接管该路径");
         let (status, body) = body_json(response).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(error_text(&body), "收件箱条目不存在");
 
         let response =
             try_routes(&state, &post("/api/direct/cancel", serde_json::json!({ "id": "x" })))
-                .expect("直发域必须接管该路径");
+                .await.expect("直发域必须接管该路径");
         let (status, body) = body_json(response).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(
@@ -1408,7 +1411,7 @@ mod tests {
         let (state, dir) = temp_state("bad-ids", Some(Arc::new(FakeOps::default())));
 
         let response = try_routes(&state, &post("/api/direct/cancel", serde_json::json!({})))
-            .expect("直发域必须接管该路径");
+            .await.expect("直发域必须接管该路径");
         let (status, body) = body_json(response).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(error_text(&body), "缺少投送 id");
@@ -1418,6 +1421,7 @@ mod tests {
             &state,
             &ctx(Method::DELETE, "/api/direct/inbox/a/b", "", Vec::new())
         )
+        .await
         .is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1430,7 +1434,7 @@ mod tests {
             ..FakeOps::default()
         });
         let (state, dir) = temp_state("snapshot", Some(ops));
-        let response = try_routes(&state, &get("/api/direct/inbox")).expect("直发域必须接管该路径");
+        let response = try_routes(&state, &get("/api/direct/inbox")).await.expect("直发域必须接管该路径");
         let (status, body) = body_json(response).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, serde_json::json!({ "items": [{ "id": "a" }], "queued": [] }));
@@ -1471,7 +1475,7 @@ mod tests {
             .headers
             .insert(header::COOKIE, "syncx_su=forged".parse().unwrap());
         for request in [post("/api/direct/send-path", body), forged] {
-            let response = try_routes(&state, &request).expect("直发域必须接管该路径");
+            let response = try_routes(&state, &request).await.expect("直发域必须接管该路径");
             let (status, body) = body_json(response).await;
             assert_eq!(status, StatusCode::FORBIDDEN);
             assert_eq!(
@@ -1522,7 +1526,7 @@ mod tests {
         ];
         for (body, expected) in cases {
             let response = try_routes(&state, &elevated_post(&state, body))
-                .expect("直发域必须接管该路径");
+                .await.expect("直发域必须接管该路径");
             let (status, body) = body_json(response).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{expected}");
             assert_eq!(error_text(&body), expected);
@@ -1541,7 +1545,7 @@ mod tests {
                 serde_json::json!({ "path": outside.to_string_lossy() }),
             ),
         )
-        .expect("直发域必须接管该路径");
+        .await.expect("直发域必须接管该路径");
         let (status, body) = body_json(response).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(error_text(&body), "需要 1 ~ 20 台目标设备");
@@ -1557,7 +1561,7 @@ mod tests {
                 }),
             ),
         )
-        .expect("直发域必须接管该路径");
+        .await.expect("直发域必须接管该路径");
         let (status, body) = body_json(response).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(error_text(&body), "批次号格式不正确");
@@ -1591,7 +1595,7 @@ mod tests {
                 }),
             ),
         )
-        .expect("直发域必须接管该路径");
+        .await.expect("直发域必须接管该路径");
         let (status, headers, _) = body_bytes(response).await;
         assert_eq!(status, StatusCode::OK);
         assert!(

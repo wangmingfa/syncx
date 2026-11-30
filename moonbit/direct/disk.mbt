@@ -7,6 +7,7 @@ pub const DISK_GUARD_MIN_FREE_BYTES : Int64 = 256L * 1024L * 1024L
 ///|
 /// 量盘(实现见 disk.c):statvfs 的 f_bavail * f_frsize,即非特权进程还能写
 /// 多少字节。
+#borrow(path)
 extern "C" fn c_free_bytes_at(path : Bytes, len : Int32) -> Int64 = "syncx_direct_free_bytes_at"
 
 ///|

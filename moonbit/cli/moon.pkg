@@ -1,5 +1,4 @@
 import {
-  "moonbitlang/async",
   "wangmingfa/syncx/cliapp",
 }
 

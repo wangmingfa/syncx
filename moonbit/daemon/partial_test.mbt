@@ -12,7 +12,7 @@ fn make_content(total : Int32) -> Bytes {
   let buf = @buffer.Buffer()
   let mut written = 0
   while written < total {
-    buf.write_bytes(unit)
+    buf.write_bytesview(unit)
     written += unit.length()
   }
   buf.to_bytes()[0:total].to_owned()

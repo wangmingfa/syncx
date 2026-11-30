@@ -226,9 +226,7 @@ pub async fn run_start(args : StartArgs) -> Unit {
                 true
               },
               chunk: (id, seq, data) =>
-                server.send_direct_chunk(device, id, seq, data) catch {
-                  _ => false
-                },
+                server.send_direct_chunk(device, id, seq, data),
             }
             direct_channels.register(device, transport)
             let direct_box = direct_boxes.open(device)

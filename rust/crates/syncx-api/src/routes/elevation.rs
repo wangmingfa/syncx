@@ -78,14 +78,22 @@ pub fn try_routes(state: &AppState, ctx: &Ctx) -> Option<Response> {
 }
 
 fn issue(state: &AppState) -> Response {
-    let cookie = state.auth.elevation_cookie();
+    let cookie = auth::cookie_header(
+        auth::ELEVATE_COOKIE,
+        &state.auth.elevation_cookie(),
+        ELEVATE_TTL_MS / 1000,
+    );
     util::set_cookie(util::ok_true(), &cookie)
 }
 
 /// 敏感路由拿到提权状态后,若本次确实带了有效提权 cookie,必须顺手滑动续期。
 pub fn reissue(state: &AppState, ctx: &Ctx, response: Response) -> Response {
     if state.auth.elevate_ok(ctx.cookie("syncx_su").as_deref()) {
-        let cookie = state.auth.elevation_cookie();
+        let cookie = auth::cookie_header(
+            auth::ELEVATE_COOKIE,
+            &state.auth.elevation_cookie(),
+            ELEVATE_TTL_MS / 1000,
+        );
         return util::with_cookie(response, &cookie);
     }
     response

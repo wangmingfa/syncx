@@ -88,7 +88,7 @@ let b64url_alphabet : Array[Char] = [
 ///|
 fn b64url_encode(data : Bytes) -> String {
   let len = data.length()
-  let buf = StringBuilder(size_hint=(len / 3 + 1) * 4)
+  let buf = StringBuilder(capacity=(len / 3 + 1) * 4)
   for i in 0..<(len / 3) {
     let b0 = data[i * 3].to_int()
     let b1 = data[i * 3 + 1].to_int()
@@ -183,7 +183,7 @@ fn json_string_escape(s : String) -> String {
   let hex : Array[Char] = [
     '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
   ]
-  let buf = StringBuilder(size_hint=s.char_length() + 2)
+  let buf = StringBuilder(capacity=s.char_length() + 2)
   for c in s.iter() {
     match c {
       '"' => buf.write_string("\\\"")

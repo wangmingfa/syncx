@@ -3541,7 +3541,8 @@ mod tests {
         let item = &b.snapshot()["inbox"][0];
         assert_eq!(item["kind"], "text");
         let id = item["id"].as_str().unwrap().to_string();
-        let (_, bytes) = b.content(&id).expect("正文应可读");
+        let (_, path, _) = b.content(&id).expect("正文应可读");
+        let bytes = std::fs::read(path).expect("正文应可读");
         assert_eq!(String::from_utf8_lossy(&bytes), "跨语言直发");
     }
 
