@@ -470,6 +470,38 @@ describe('git auto-commit retries local failures instead of dropping the notify'
     (manager as unknown as { close(): void }).close();
   });
 
+  it.skipIf(!HAS_GIT)('settles the banner when the user commits manually after auto-retry gave up', async () => {
+    const { share, manager, folder } = boot('full');
+    const internals = manager as unknown as Internals;
+    const lock = join(share, '.git', 'index.lock');
+
+    land(folder, share, 'a.txt', 'from peer');
+    writeFileSync(lock, '');
+    internals.onGitCommitNotify(notify('g'.repeat(40)));
+    for (let i = 0; i < 5; i++) {
+      folder.gitAutoCommitRetryAt = undefined; // 模拟退避到点
+      await internals.flushPendingGitNotify();
+    }
+    expect(folder.gitAutoCommitAttempts).toBe(5);
+    expect(manager.getFolderErrors().some((e) => e.folder === 'main')).toBe(true);
+
+    // 用户绕过 syncx 直接在终端手动提交:删锁 + git add -A && git commit(工作树干净)
+    rmSync(lock);
+    git(share, ['add', '-A']);
+    git(share, ['commit', '-q', '-m', 'manual commit']);
+    expect(git(share, ['status', '--porcelain'])).toBe('');
+
+    // 下一轮扫描结算:工作树已被外部清干净 → 横幅自清、基线推进,不再误报
+    await internals.flushPendingGitNotify();
+    expect(folder.pendingGitNotify).toBeNull();
+    expect(folder.gitAutoCommitAttempts).toBe(0);
+    expect(folder.gitAutoCommitRetryAt).toBeUndefined();
+    expect(manager.getFolderErrors().some((e) => e.folder === 'main')).toBe(false);
+    expect(folder.lastCommitHash).toBe(git(share, ['rev-parse', 'HEAD']));
+
+    (manager as unknown as { close(): void }).close();
+  });
+
   it.skipIf(!HAS_GIT)('reports the pending notify, retry state and index.lock, and deletes only the lock', async () => {
     const { share, manager, folder } = boot('full');
     const internals = manager as unknown as Internals;

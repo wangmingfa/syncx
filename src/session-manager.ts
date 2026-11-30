@@ -2190,7 +2190,19 @@ export class SyncSessionManager {
       }
       // 自动重试已放弃:通知还挂着,但不再由扫描反复尝试 —— 留给用户手动重试,
       // 或下一条通知覆盖槽位时把计数归零(见 onGitCommitNotify)。
-      if (folder.gitAutoCommitAttempts >= GIT_AUTO_COMMIT_MAX_ATTEMPTS) continue;
+      // 手动重试之外还有一条出路:用户直接在终端 `git commit` 把工作树清干净 ——
+      // 这笔内容已经提交,横幅再挂着就是误报,结清并推进基线;工作树仍脏才保留
+      // 横幅等手动「立即提交」或下一条通知。
+      if (folder.gitAutoCommitAttempts >= GIT_AUTO_COMMIT_MAX_ATTEMPTS) {
+        if (!(await hasUncommittedChanges(folder.path))) {
+          this.logger.info(
+            `git auto-commit settled by external manual commit: ${folder.id} (from ${pending.msg.fromDeviceId}) "${pending.msg.commitMessage.split('\n')[0]}"`,
+          );
+          this.settlePendingGitNotify(folder);
+          this.setGitBaseline(folder, await getLastCommitHash(folder.path));
+        }
+        continue;
+      }
       // 暂停与身份拦阻是结算的中场休息、不是挡法本身:挂起计时清零,恢复后重新起算 ——
       // 否则一次隔夜的定时暂停就能把下面「交换未落定」的 60s 封顶用光,解停后对端
       // 的索引还没换完,半套文件就被强提交了。
