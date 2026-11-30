@@ -226,6 +226,10 @@ const titleId = `modal-title-${useId()}`;
   font-weight: 600;
   letter-spacing: -0.01em;
   margin-bottom: 4px;
+  /* 右上角 ×(圆 34px、right: 14px、侵入内容区约 22px)不能盖住标题:
+     标题行与裸标题都往右让出一段。桌面宽弹窗标题短、右侧本是空白,加了无副作用;
+     窄屏长标题(如「Git 推送(/home/...)」含路径)才见真章 —— 不避让会被 × 压住尾部。 */
+  padding-right: 36px;
 }
 
 /* 标题与目录路径同一行,长路径省略号截断,悬停 title 看全 */
@@ -239,7 +243,13 @@ const titleId = `modal-title-${useId()}`;
 
 .modal-title-row .modal-title {
   margin-bottom: 0;
-  flex-shrink: 0;
+  /* 长标题(含路径)在窄屏收缩省略,而不是硬顶到右上角 × 下面。
+     flex-shrink: 0 会把整行撑出内容区,移动端必现重叠。 */
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .modal-title-path {
