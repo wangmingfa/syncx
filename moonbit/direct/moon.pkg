@@ -1,6 +1,7 @@
 import {
   "wangmingfa/syncx/core",
   "wangmingfa/syncx/net",
+  "wangmingfa/syncx/log",
   "cc06b/mooncry/lib",
   "moonbitlang/async",
   "moonbitlang/async/fs",
@@ -11,6 +12,7 @@ import {
 import {
   "wangmingfa/syncx/core",
   "wangmingfa/syncx/net",
+  "wangmingfa/syncx/log",
   "cc06b/mooncry/lib",
   "moonbitlang/async",
   "moonbitlang/async/fs",
@@ -19,3 +21,7 @@ import {
 } for "test"
 
 supported_targets = "native"
+
+options(
+  "native-stub": [ "disk.c" ],
+)

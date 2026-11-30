@@ -527,3 +527,93 @@ test "status_json:device_infos 快照透传(装配层/增删路由维护)" {
     _ => panic()
   }
 }
+
+///|
+/// 按本机路径发送 = 显式外泄通道:先解析体(坏 JSON 是 400),再过提权门
+/// (403),之后才是目标 / 批次 / 路径的校验 —— 顺序与 Node/Rust 对齐。
+async test "POST /api/direct/send-path:提权门与校验顺序" {
+  let mut options = test_options()
+  options.direct = Some(
+    @direct.DirectService::new("/tmp/syncx-mb-api-sendpath") catch {
+      _ => panic()
+    },
+  )
+  let app = @api.build_app(options)
+  let session = mint_ticket()
+  // 无提权票据 + 坏 JSON:先报解析错误,不把提权门当第一道
+  let response = @mocket.dispatch_http(
+    app,
+    "POST",
+    "/api/direct/send-path",
+    { "Cookie": "syncx_session=\{session}" },
+    b"{not json",
+  )
+  assert_eq(response.status_code.to_int(), 400)
+  let body : Json = response.read_body()
+  assert_true(body is Object(_))
+  // 合法 JSON 无提权票据 → 403
+  let response = @mocket.dispatch_http(
+    app,
+    "POST",
+    "/api/direct/send-path",
+    { "Cookie": "syncx_session=\{session}" },
+    b"{}",
+  )
+  assert_eq(response.status_code.to_int(), 403)
+  let obj = require_object(response.read_body())
+  assert_true(
+    obj.get("error")
+      is Some(String("按本机路径发送需要验证:请用控制令牌或密码完成验证")),
+  )
+  // 有效提权票据:目标缺失 → 400;批次号坏 → 400(均在路径校验之前)
+  let su = @api.elevation_cookie_value("test-token", None)
+  let response = @mocket.dispatch_http(
+    app,
+    "POST",
+    "/api/direct/send-path",
+    { "Cookie": "syncx_session=\{session}; syncx_su=\{su}" },
+    b"{}",
+  )
+  assert_eq(response.status_code.to_int(), 400)
+  assert_true(
+    require_object(response.read_body()).get("error")
+      is Some(String("需要 1 ~ 20 台目标设备")),
+  )
+  let response = @mocket.dispatch_http(
+    app,
+    "POST",
+    "/api/direct/send-path",
+    { "Cookie": "syncx_session=\{session}; syncx_su=\{su}" },
+    b"{\"deviceId\":\"DEV-B\",\"batch\":\"../etc\"}",
+  )
+  assert_eq(response.status_code.to_int(), 400)
+  assert_true(
+    require_object(response.read_body()).get("error")
+      is Some(String("批次号格式不正确")),
+  )
+  // 路径校验:缺省、相对路径分别报各自的错
+  let response = @mocket.dispatch_http(
+    app,
+    "POST",
+    "/api/direct/send-path",
+    { "Cookie": "syncx_session=\{session}; syncx_su=\{su}" },
+    b"{\"deviceId\":\"DEV-B\"}",
+  )
+  assert_eq(response.status_code.to_int(), 400)
+  assert_true(
+    require_object(response.read_body()).get("error")
+      is Some(String("需要文件路径")),
+  )
+  let response = @mocket.dispatch_http(
+    app,
+    "POST",
+    "/api/direct/send-path",
+    { "Cookie": "syncx_session=\{session}; syncx_su=\{su}" },
+    b"{\"deviceId\":\"DEV-B\",\"path\":\"relative.txt\"}",
+  )
+  assert_eq(response.status_code.to_int(), 400)
+  assert_true(
+    require_object(response.read_body()).get("error")
+      is Some(String("请填写绝对路径（指 daemon 所在机器）")),
+  )
+}

@@ -200,5 +200,8 @@ export async function writeZip(dest: string, entries: ZipEntry[]): Promise<ZipRe
   return { size: offset, sha256: hash.digest('hex'), names };
 }
 
-/** 供测试与调用方判断:一次打包最多塞这么多(与直发单文件上限同口径)。 */
+/**
+ * 一次打包最多塞这么多:固定 100MB,不随直发单文件上限(10GB)放大 ——
+ * 打包是给「一堆小文件合一张卡」用的,见 ADR-0028 第 17 条。
+ */
 export const ZIP_MAX_BYTES = 100 * 1024 * 1024;

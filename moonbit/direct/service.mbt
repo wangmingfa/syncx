@@ -38,6 +38,9 @@ struct Outgoing {
   mut source_path : String?
   mut fd : @fs.File?
   sha256 : String?
+  /// true = 源文件属于用户(按本机路径发送):daemon 只读不删,也不登记
+  /// 暂存引用计数(否则最后一笔释放会把它当暂存删掉);且不允许离线排队。
+  external : Bool
   total_chunks : Int64?
   mut acked : Int64
   mut next_seq : Int64

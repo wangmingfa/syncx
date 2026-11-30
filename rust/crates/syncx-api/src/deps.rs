@@ -11,7 +11,7 @@
 //! 没有注入的能力一律按「不可用」处理,路由回 503 —— 与 Node 里 `if (!deps.x)` 的
 //! 分支同款,前端据此显示对应的提示,而不是看到一个空数组以为「本来就没有」。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -167,8 +167,11 @@ pub trait ControlOps: Send + Sync {
     fn direct_snapshot(&self) -> OpResult<Value> {
         Err(OpError::Unavailable)
     }
-    /// 取一条收件箱内容:元数据 + 原始字节(文本是 UTF-8 字节)。
-    fn direct_content(&self, _id: &str) -> OpResult<(Value, Vec<u8>)> {
+    /// 取一条收件箱内容:元数据 + 盘上路径 + 字节数。
+    ///
+    /// 正文**不**交给这里读:单文件上限 10GB,读成 `Vec<u8>` 就是一次 OOM。
+    /// 路由拿路径直接流式回给浏览器,`size` 用来写 `Content-Length`。
+    fn direct_content(&self, _id: &str) -> OpResult<(Value, PathBuf, u64)> {
         Err(OpError::Unavailable)
     }
     fn direct_remove(&self, _id: &str) -> OpResult<bool> {
@@ -196,24 +199,29 @@ pub trait ControlOps: Send + Sync {
     fn direct_send_text(&self, _device_ids: &[String], _text: &str) -> OpResult<Value> {
         Err(OpError::Unavailable)
     }
-    /// 逐台投送文件:先落暂存区,再发起提议。返回形状同上。
+    /// 逐台投送一个**已落盘**的文件:先确认暂存,再发起提议。返回形状同上。
+    ///
+    /// 调用方负责先把内容落到 `path`(浏览器上传边收边写,或本机路径直接指过去),
+    /// 并算好 `sha256`。`external` = 文件属于用户:不删、不进离线队列。
     fn direct_send_file(
         &self,
         _device_ids: &[String],
         _name: &str,
         _size: u64,
-        _bytes: &[u8],
+        _path: &Path,
+        _sha256: &str,
         _batch: Option<&str>,
+        _external: bool,
     ) -> OpResult<Value> {
         Err(OpError::Unavailable)
     }
-    /// 打包模式的上传:只落批次暂存区,不投送(等 `/api/direct/zip` 统一打包)。
+    /// 打包模式的上传:把已落盘的文件挪进批次暂存区,不投送(等 `/api/direct/zip`)。
     fn direct_stage_zip(
         &self,
         _batch: &str,
         _name: &str,
         _size: u64,
-        _bytes: &[u8],
+        _path: &Path,
     ) -> OpResult<Value> {
         Err(OpError::Unavailable)
     }

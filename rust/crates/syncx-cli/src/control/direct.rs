@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -34,10 +35,14 @@ use super::ControlLink;
 const WINDOW: u64 = 4;
 /// 文本上限(64KB UTF-8 字节,不是字符数)。
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
-/// 单文件上限 100MB:超过请走共享目录。
-pub const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
+/// 单文件上限 10GB(2026-11 放开,与 Node 的 `DIRECT_MAX_FILE_BYTES` 同值)。
+/// 沿用同一套分片协议:256KB 一片 = 40960 片,账本与进度用 u64 都还宽裕。
+pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 /// 收件箱软配额:超出后拒绝新入站,避免把 daemon 数据目录撑爆。
-const INBOX_QUOTA_BYTES: u64 = 512 * 1024 * 1024;
+///
+/// 必须 ≥ 单文件上限,否则最大文件永远进不来;12GB = 一个 10GB 文件 + 2GB 余量。
+/// 只统计本机留存的条目 —— 另存到用户目录的 external 回执字节在用户盘上,不计。
+pub const INBOX_QUOTA_BYTES: u64 = 12 * 1024 * 1024 * 1024;
 const OFFER_TIMEOUT_MS: i64 = 120_000;
 const RETRY_MS: i64 = 5_000;
 const MAX_RETRIES: u32 = 3;
@@ -50,6 +55,42 @@ const MAX_QUEUED: usize = 20;
 const QUEUE_MAX_BYTES: u64 = 512 * 1024 * 1024;
 /// 排队项探测通道的间隔:会话事件与入队可能擦肩而过,定时器兜一层。
 const QUEUE_PROBE_MS: i64 = 5_000;
+/// 传输中进度推送的节流间隔(与 Node 的 `DIRECT_PROGRESS_NOTIFY_MS` 同值)。
+///
+/// 状态中枢自身「有变化才推 + 兜底 5s 一帧」:光靠兜底,Web 端只能拿到 5s 粒度的
+/// 进度,算不出跟手的速度;而每片 256KB 都推一次全量状态又太贵(要重算目录统计)。
+const PROGRESS_NOTIFY_MS: i64 = 1_000;
+/// 磁盘守卫保留水位:可用空间低于它视为「盘快满」,停止接收(与 Node `disk.ts` 同值)。
+///
+/// 256MB 的依据:同步器写失败最伤的不是「这次没收下」,而是半截文件与反复重试继续
+/// 压盘 —— 留出系统/应用运行的余量,让失败提前到「预估阶段」。
+const DISK_GUARD_MIN_FREE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// 查询某路径所在磁盘的真实可用空间(字节),与 Node 的 `freeBytesAt` 对齐。
+///
+/// 用 `f_bavail`(非特权用户实际可写,不含 root 预留块)而不是 `f_bfree`。
+/// 返回 `None` = 查询失败(路径暂不可读 / 平台不支持)—— 调用方必须按「无意见,
+/// 放行」处理:守卫绝不能因为自己读不到而比没有守卫时更糟。
+fn free_bytes_at(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: 路径是合法的 NUL 结尾 C 字符串,statvfs 只写这块零初始化的结构体。
+        unsafe {
+            let mut stat: libc::statvfs = std::mem::zeroed();
+            if libc::statvfs(raw.as_ptr(), &mut stat) != 0 {
+                return None;
+            }
+            Some(stat.f_bavail as u64 * stat.f_bsize as u64)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -102,7 +143,33 @@ fn is_sha256(value: &str) -> bool {
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 
+/// 收件箱已占用字节(配额口径),与 Node 的 `inboxUsedBytes` 同算法。
+///
+/// `external` = 已另存到用户目录的文件:字节在用户的盘上,删回执也不删文件,
+/// 计进配额会让「收一个 10GB 文件再另存」永久吃掉 10GB 额度,之后连小文件都收不进来。
+fn inbox_used_bytes(items: &[Item]) -> u64 {
+    items
+        .iter()
+        .map(|i| {
+            if i.kind == "file" && i.external == Some(true) {
+                0
+            } else {
+                i.size
+            }
+        })
+        .sum()
+}
+
 /* ============================ 状态 ============================ */
+
+/// io 错误进日志的尾巴:带上 raw errno(EXDEV=18 / EPERM=1 / ENOSPC=28…)。
+/// 落盘失败只给 message 往往看不出是跨卷还是权限 —— 与 Node `errFields` 同口径。
+fn err_tail(e: &std::io::Error) -> String {
+    match e.raw_os_error() {
+        Some(code) => format!(" error={e} code={code}"),
+        None => format!(" error={e}"),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutState {
@@ -151,6 +218,9 @@ struct Outgoing {
     size: u64,
     sha256: Option<String>,
     source_path: Option<PathBuf>,
+    /// `true` = 文件属于用户(网页填 daemon 本机路径直接发送):daemon 只借引用读取,
+    /// 传输结束/失败/过期都不得删除,也不进离线队列。
+    external: bool,
     /// 排队时保留正文:入队到补发之间可能跨 daemon 重启。
     text: Option<String>,
     batch_id: Option<String>,
@@ -234,6 +304,10 @@ struct QueuedRecord {
     sha256: Option<String>,
     #[serde(default)]
     batch_id: Option<String>,
+    /// `true` = 用户本机文件(按路径发送)。这类投送永远不入队,字段只为台账形状
+    /// 与 Node 的 `queue.json` 逐字对齐,读旧台账时缺省即 `false`。
+    #[serde(default)]
+    external: bool,
 }
 
 /// 跨重启续传台账(与 Node 的 `inbox/resume.json` 同结构、同键序)。
@@ -263,6 +337,9 @@ struct ResumeOut {
     paused_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     batch_id: Option<String>,
+    /// `true` = 用户本机文件:重启后续传照旧读它,过期清理时不得删。
+    #[serde(default)]
+    external: bool,
 }
 
 /// 入站:半截文件固定叫 `.tmp/in-<id>`,不必存路径。
@@ -309,6 +386,9 @@ pub struct DirectService {
     state: Mutex<State>,
     get_link: GetLink,
     on_change: OnChange,
+    /// 上次因进度推进而推状态的时间(毫秒);0 = 从未推过。
+    /// 放在状态锁之外:节流判断不该为了一次时间比较去抢全局锁。
+    last_progress_notify: AtomicI64,
 }
 
 impl DirectService {
@@ -338,6 +418,7 @@ impl DirectService {
             }),
             get_link,
             on_change,
+            last_progress_notify: AtomicI64::new(0),
         });
         service.load_queue();
         service.load_resume();
@@ -354,6 +435,19 @@ impl DirectService {
             return;
         }
         (self.on_change)();
+    }
+
+    /// 进度推进时推一帧状态(节流);收尾/取消/失败等一次性事件仍走 [`Self::notify`]。
+    ///
+    /// 调用方必须**先放掉状态锁**:`notify` 自己要再拿一次锁,持锁调用会自锁死。
+    fn notify_progress(&self) {
+        let now = now_ms();
+        let last = self.last_progress_notify.load(Ordering::Relaxed);
+        if now - last < PROGRESS_NOTIFY_MS {
+            return;
+        }
+        self.last_progress_notify.store(now, Ordering::Relaxed);
+        self.notify();
     }
 
     /* ---------------------------- 持久化 ---------------------------- */
@@ -391,6 +485,7 @@ impl DirectService {
                     .map(|p| p.to_string_lossy().to_string()),
                 sha256: o.sha256.clone(),
                 batch_id: o.batch_id.clone(),
+                external: o.external,
             })
             .collect();
         let path = self.root.join("queue.json");
@@ -418,6 +513,12 @@ impl DirectService {
             if !is_safe_id(&rec.id) || now - rec.queued_at > QUEUE_TTL_MS {
                 continue;
             }
+            // external 的用户文件永远不会进离线队列(见 `send_file`):台账里万一有,
+            // 只可能是旧版本或手工编辑留下的,整条丢弃 —— 也绝不能拿它登记引用计数,
+            // 否则最后一笔释放会把用户的文件当暂存删掉。
+            if rec.external {
+                continue;
+            }
             // 文件暂存已经没了(被手工清过):这条没法再投,直接跳过。
             let source_path = rec.source_path.as_ref().map(PathBuf::from);
             if !rec.kind.eq("text") {
@@ -434,6 +535,7 @@ impl DirectService {
                 size: rec.size,
                 sha256: rec.sha256.clone(),
                 source_path: source_path.clone(),
+                external: rec.external,
                 text: rec.text.clone(),
                 batch_id: rec.batch_id.clone(),
                 state: OutState::Queued,
@@ -456,6 +558,8 @@ impl DirectService {
                 finished_at: None,
                 file: None,
             };
+            // 走到这里的都是 daemon 自己的暂存文件:登记引用,群发共用一个文件,
+            // 最后一笔释放时才真正删。
             if let Some(p) = source_path {
                 *state.source_refs.entry(p).or_insert(0) += 1;
             }
@@ -500,6 +604,7 @@ impl DirectService {
                 // 续传窗口从「最后一次确认它还活着」算起,而不是用户点发送那一刻。
                 paused_at: out.paused_at.unwrap_or(now),
                 batch_id: out.batch_id.clone(),
+                external: out.external,
             });
         }
         let mut incoming: Vec<ResumeIn> = Vec::new();
@@ -570,7 +675,11 @@ impl DirectService {
             let source = PathBuf::from(&r.source_path);
             let fresh = now - r.paused_at <= RESUME_TTL_MS;
             if !(fresh && r.bytes_done < r.size && source.exists()) {
-                dead_sources.push(source);
+                // 用户本机文件只在台账里借用:过期清理不碰它,也不进 dead_sources
+                // (那份清单只收 daemon 自己的暂存文件)。
+                if !r.external {
+                    dead_sources.push(source);
+                }
                 continue;
             }
             let acked = r.bytes_done / DIRECT_CHUNK_BYTES as u64;
@@ -582,6 +691,7 @@ impl DirectService {
                 size: r.size,
                 sha256: Some(r.sha256),
                 source_path: Some(source.clone()),
+                external: r.external,
                 text: None,
                 batch_id: r.batch_id,
                 state: OutState::Paused,
@@ -601,7 +711,10 @@ impl DirectService {
                 finished_at: None,
                 file: None,
             };
-            *state.source_refs.entry(source).or_insert(0) += 1;
+            // external 路径不登记引用计数:它不属于 daemon 的暂存区。
+            if !out.external {
+                *state.source_refs.entry(source).or_insert(0) += 1;
+            }
             state.outgoing.insert(r.id, out);
         }
         for path in dead_sources {
@@ -663,6 +776,7 @@ impl DirectService {
             );
         }
         // 丢弃过的条目不要留在文件里,否则下次启动又捞出来判一遍。
+        tracing::info!(outgoing = state.outgoing.len(), incoming = state.incoming.len(), "直发续传台账恢复");
         Self::write_resume(&self.root, &state);
     }
 
@@ -736,20 +850,29 @@ impl DirectService {
                 "state": if inc.state == InState::Paused { "paused" } else { "transferring" },
             }));
         }
-        // `zip` 是**能力声明**:前端据此决定要不要显示「打包成一个压缩包」。
+        // `zip` / `maxFileBytes` / `sendByPath` 是**能力声明**:前端据此决定要不要显示
+        // 「打包成一个压缩包」、单文件即时拦截的额度,以及「按本机路径发送」入口。
         // 三个后端各自报自己有没有,前端就不再按 runtime 猜。
-        json!({ "inbox": inbox, "pending": pending, "transfers": transfers, "zip": true })
+        json!({
+            "inbox": inbox,
+            "pending": pending,
+            "transfers": transfers,
+            "zip": true,
+            "maxFileBytes": MAX_FILE_BYTES,
+            "sendByPath": true,
+        })
     }
 
-    /// 取一条收件箱内容。文件返回原始字节,文本返回 UTF-8 字节。
-    pub fn content(&self, id: &str) -> Option<(Value, Vec<u8>)> {
+    /// 取一条收件箱内容的落盘位置与大小。正文由路由流式回给浏览器 ——
+    /// 10GB 上限下把整份读进内存会直接把 daemon 撑爆。
+    pub fn content(&self, id: &str) -> Option<(Value, PathBuf, u64)> {
         let (meta, path) = {
             let state = self.lock();
             let item = state.items.iter().find(|i| i.id == id)?;
             (serde_json::to_value(item).ok()?, PathBuf::from(&item.path))
         };
-        let data = fs::read(path).ok()?;
-        Some((meta, data))
+        let size = fs::metadata(&path).ok()?.len();
+        Some((meta, path, size))
     }
 
     /// 删除一条收件箱记录(连同正文;不可逆)。另存到用户目录的只删回执。
@@ -788,8 +911,11 @@ impl DirectService {
         let id = out.id.clone();
         {
             let mut state = self.lock();
+            // external 的路径归用户所有:不登记引用计数,否则最后 release 会把它当暂存删掉。
             if let Some(path) = &out.source_path {
-                *state.source_refs.entry(path.clone()).or_insert(0) += 1;
+                if !out.external {
+                    *state.source_refs.entry(path.clone()).or_insert(0) += 1;
+                }
             }
             state.outgoing.insert(id.clone(), out);
             // 只保留最近 30 条:排队项不能被顺手挤掉,那是用户明确交代要等的。
@@ -802,7 +928,11 @@ impl DirectService {
                     .map(|o| o.id.clone());
                 if let Some(id) = oldest {
                     if let Some(victim) = state.outgoing.remove(&id) {
-                        Self::release_source(&mut state, &victim);
+                        Self::release_source_path(
+                            &mut state,
+                            victim.source_path.clone(),
+                            victim.external,
+                        );
                         state.out_link.remove(&id);
                     }
                 }
@@ -816,22 +946,30 @@ impl DirectService {
         id
     }
 
-    fn release_source(state: &mut State, out: &Outgoing) {
-        let Some(path) = &out.source_path else {
+    /// 释放一笔投送对暂存文件的引用;只有群发的最后一笔才真正删文件。
+    ///
+    /// **所有删除路径(完成、取消、取消排队、挤出、关停、续传过期)都走这里**:
+    /// external 是用户自己的文件,借来读一遍就还,绝不删 —— 分散成多份删除逻辑,
+    /// 早晚有一处漏了这条判断,把用户盘上的文件删掉。
+    fn release_source_path(state: &mut State, path: Option<PathBuf>, external: bool) {
+        let Some(path) = path else {
             return;
         };
+        if external {
+            return;
+        }
         let left = state
             .source_refs
-            .get(path)
+            .get(&path)
             .copied()
             .unwrap_or(1)
             .saturating_sub(1);
         if left > 0 {
-            state.source_refs.insert(path.clone(), left);
+            state.source_refs.insert(path, left);
             return;
         }
-        state.source_refs.remove(path);
-        let _ = fs::remove_file(path);
+        state.source_refs.remove(&path);
+        let _ = fs::remove_file(&path);
     }
 
     fn check_queue_room(state: &State, extra: u64) -> Result<(), String> {
@@ -850,7 +988,10 @@ impl DirectService {
             .map(|o| if o.is_text { 0 } else { o.size })
             .sum();
         if bytes + extra > QUEUE_MAX_BYTES {
-            return Err("离线排队的文件总量已满(512 MB),请等设备上线或先取消一些".into());
+            return Err(format!(
+                "离线排队的文件总量已满({}),请等设备上线或先取消一些",
+                syncx_core::fmt_bytes(QUEUE_MAX_BYTES)
+            ));
         }
         Ok(())
     }
@@ -880,6 +1021,7 @@ impl DirectService {
             size: len as u64,
             sha256: None,
             source_path: None,
+            external: false,
             text: if queued { Some(text.to_string()) } else { None },
             batch_id: None,
             state: OutState::Offering,
@@ -933,6 +1075,10 @@ impl DirectService {
 
     /// 发起文件直发。`source_path` 是已落在**非共享暂存区**的完整文件。
     ///
+    /// `external` = 文件属于用户(网页填 daemon 本机路径直接发送):daemon 只借引用
+    /// 读取,传输结束/失败/过期都不得删除,也不允许离线排队 —— 排队要等最多 24 小时
+    /// 才去读它,期间路径可能被删除、被改写、甚至换了一块盘。
+    ///
     /// 参数多是有意的:每一个都对应 Node 侧 `sendFile` 的一个入参,合成结构体只会让
     /// 「哪个字段该由谁算」变模糊(指纹由路由算、批次由弹窗给)。
     #[allow(clippy::too_many_arguments)]
@@ -944,13 +1090,30 @@ impl DirectService {
         size: u64,
         sha256: &str,
         batch_id: Option<&str>,
+        external: bool,
         link: Option<ControlLink>,
     ) -> Result<(String, bool), String> {
         if size == 0 || size > MAX_FILE_BYTES {
-            return Err(format!("文件大小必须在 1 ~ {MAX_FILE_BYTES} 字节之间"));
+            return Err(format!(
+                "文件大小必须在 1 字节 ~ {} 之间",
+                syncx_core::fmt_bytes(MAX_FILE_BYTES)
+            ));
         }
         if !is_sha256(sha256) {
             return Err("文件指纹格式不正确".into());
+        }
+        // 检查顺序与 Node 一致:先判 external 的离线,再判大文件的排队上限 ——
+        // 两者同时命中时应说清「按本机路径发送需要对方在线」这条更根本的原因。
+        if external && link.is_none() {
+            return Err("按本机路径发送需要对方在线".into());
+        }
+        // 排队会把整份副本留在暂存区最长 24 小时:大文件只在对方在线时发,
+        // 直接报明白原因,别让用户看到含混的「队列已满」。
+        if link.is_none() && size > QUEUE_MAX_BYTES {
+            return Err(format!(
+                "超过 {} 的文件需要对方在线才能发送",
+                syncx_core::fmt_bytes(QUEUE_MAX_BYTES)
+            ));
         }
         let queued = link.is_none();
         if queued {
@@ -968,6 +1131,7 @@ impl DirectService {
             size,
             sha256: Some(sha256.to_string()),
             source_path: Some(source_path.to_path_buf()),
+            external,
             text: None,
             batch_id: batch.clone(),
             state: OutState::Offering,
@@ -987,6 +1151,17 @@ impl DirectService {
             file: None,
         };
         self.new_outgoing(out, queued);
+        tracing::info!(
+            id = %id,
+            to = %device_id,
+            name = %safe_name,
+            size,
+            batch = ?batch,
+            external,
+            queued,
+            source = %source_path.display(),
+            "直发文件开始投送"
+        );
         if let Some(link) = link {
             let offer = ControlMessage::DirectFileOffer {
                 id: id.clone(),
@@ -1033,31 +1208,32 @@ impl DirectService {
             Some(error.unwrap_or_else(|| "传输失败".into()))
         };
         out.finished_at = Some(now);
-        // 释放暂存文件:群发时只有最后一笔才真正删。
+        let device = out.device_id.clone();
+        let name = out.name.clone().unwrap_or_default();
+        let size = out.size;
+        let done = out.bytes_done;
+        let failure = out.error.clone();
+        // 释放暂存文件:群发时只有最后一笔才真正删;external 的用户文件一律不删。
         let path = out.source_path.take();
-        if let Some(path) = path {
-            let left = state
-                .source_refs
-                .get(&path)
-                .copied()
-                .unwrap_or(1)
-                .saturating_sub(1);
-            if left > 0 {
-                state.source_refs.insert(path, left);
-            } else {
-                state.source_refs.remove(&path);
-                let _ = fs::remove_file(&path);
-            }
-        }
+        let external = out.external;
+        Self::release_source_path(&mut state, path, external);
         Self::write_resume(&self.root, &state);
         drop(state);
+        match failure {
+            Some(err) => {
+                tracing::warn!(id = %id, to = %device, name = %name, size, bytes_done = done, error = %err, "直发发送失败");
+            }
+            None => {
+                tracing::info!(id = %id, to = %device, name = %name, size, bytes_done = done, "直发发送完成");
+            }
+        }
         self.save_queue();
         self.notify();
     }
 
     fn cancel_outgoing(&self, id: &str, error: &str) {
         let mut state = self.lock();
-        let path = {
+        let (path, external, device, name, size) = {
             let Some(out) = state.outgoing.get_mut(id) else {
                 return;
             };
@@ -1066,25 +1242,19 @@ impl DirectService {
             out.error = Some(error.to_string());
             out.finished_at = Some(now_ms());
             // 借用到此为止:下面的 source_refs 与 out_link 是 state 的另一半。
-            out.source_path.take()
+            (
+                out.source_path.take(),
+                out.external,
+                out.device_id.clone(),
+                out.name.clone().unwrap_or_default(),
+                out.size,
+            )
         };
+        Self::release_source_path(&mut state, path, external);
         let link = state.out_link.get(id).cloned();
-        if let Some(path) = path {
-            let left = state
-                .source_refs
-                .get(&path)
-                .copied()
-                .unwrap_or(1)
-                .saturating_sub(1);
-            if left > 0 {
-                state.source_refs.insert(path, left);
-            } else {
-                state.source_refs.remove(&path);
-                let _ = fs::remove_file(&path);
-            }
-        }
         Self::write_resume(&self.root, &state);
         drop(state);
+        tracing::warn!(id = %id, to = %device, name = %name, size, reason = %error, "直发发送中止");
         if let Some(link) = link {
             send_control(
                 &link,
@@ -1115,6 +1285,7 @@ impl DirectService {
         out.resuming = true;
         out.paused_at = Some(now_ms());
         out.error = None;
+        tracing::info!(id = %id, to = %out.device_id, name = %out.name.clone().unwrap_or_default(), bytes_done = out.bytes_done, "直发发送暂停");
         Self::write_resume(&self.root, &state);
         drop(state);
         self.notify();
@@ -1197,6 +1368,7 @@ impl DirectService {
     fn cleanup_incoming(&self, id: &str) {
         let mut state = self.lock();
         if let Some(inc) = state.incoming.remove(id) {
+            tracing::debug!(id = %id, name = %inc.name, state = ?inc.state, bytes_done = inc.bytes_done, tmp = %inc.tmp_path.display(), "直发丢弃入站");
             let _ = fs::remove_file(&inc.tmp_path);
         }
         Self::write_resume(&self.root, &state);
@@ -1214,6 +1386,7 @@ impl DirectService {
             inc.received.clear();
             inc.state = InState::Paused;
             inc.paused_at = Some(now_ms());
+            tracing::info!(id = %id, from = %inc.from, name = %inc.name, bytes_done = inc.bytes_done, "直发接收暂停");
         }
         Self::write_resume(&self.root, &state);
         drop(state);
@@ -1259,6 +1432,7 @@ impl DirectService {
         // 已经接上了:从台账里撤掉,别让重启后的自己以为它还停在那儿。
         Self::write_resume(&self.root, &state);
         drop(state);
+        tracing::info!(id = %id, from = %from, offset, size, "直发续传接上");
         send_control(
             link,
             ControlMessage::DirectReply {
@@ -1297,6 +1471,7 @@ impl DirectService {
             let tmp = inc.tmp_path.clone();
             let from = inc.from.clone();
             let id = inc.id.clone();
+            tracing::info!(id = %id, from = %from, name = %inc.name, reason = reason.unwrap_or("对方拒绝了接收"), "直发拒绝接收");
             state.incoming.remove(&id);
             let _ = fs::remove_file(tmp);
             drop(state);
@@ -1318,6 +1493,37 @@ impl DirectService {
             self.notify();
             return true;
         }
+        // 确认时刻再量一次盘:提议可能已躺了几分钟,期间别的东西可能把盘写满。
+        // 与提议时同一条文案,失败也走 direct-result(用户点的是「接收」,得给回执)。
+        let need = inc.size + DISK_GUARD_MIN_FREE_BYTES;
+        if let Some(free) = free_bytes_at(&self.tmp_dir) {
+            if free < need {
+                let tmp_path = inc.tmp_path.clone();
+                let id = inc.id.clone();
+                tracing::warn!(id = %id, name = %inc.name, free, need, "直发确认接收被拒:磁盘不足");
+                state.incoming.remove(&id);
+                let _ = fs::remove_file(&tmp_path);
+                drop(state);
+                send_control(
+                    link,
+                    ControlMessage::DirectResult {
+                        id,
+                        from_device_id: String::new(),
+                        ok: false,
+                        error: Some(format!(
+                            "本机磁盘可用空间不足(需约 {} 空闲)",
+                            syncx_core::fmt_bytes(need)
+                        )),
+                        version: None,
+                        hostname: None,
+                        platform: None,
+                        runtime: None,
+                    },
+                );
+                self.notify();
+                return true;
+            }
+        }
         // 只在真正开始接收时记下另存目录;拒绝路径完全不碰用户文件系统。
         inc.save_dir = save_dir.map(|p| p.to_path_buf());
         let tmp_path = inc.tmp_path.clone();
@@ -1334,6 +1540,7 @@ impl DirectService {
             Err(e) => {
                 let from = inc.from.clone();
                 let id = inc.id.clone();
+                tracing::warn!(id = %id, name = %inc.name, tmp = %tmp_path.display(), tail = %err_tail(&e), "直发创建临时文件失败");
                 state.incoming.remove(&id);
                 let _ = fs::remove_file(&tmp_path);
                 drop(state);
@@ -1358,6 +1565,14 @@ impl DirectService {
         let id = inc.id.clone();
         inc.state = InState::Transferring;
         inc.last_progress_at = now_ms();
+        match &inc.save_dir {
+            Some(dir) => {
+                tracing::info!(id = %id, from = %inc.from, name = %inc.name, size = inc.size, mode = "另存", target = %dir.display(), "直发确认接收");
+            }
+            None => {
+                tracing::info!(id = %id, from = %inc.from, name = %inc.name, size = inc.size, mode = "收件箱", "直发确认接收");
+            }
+        }
         Self::write_resume(&self.root, &state);
         drop(state);
         send_control(
@@ -1456,20 +1671,8 @@ impl DirectService {
         out.error = None;
         out.finished_at = Some(now_ms());
         let path = out.source_path.take();
-        if let Some(path) = path {
-            let left = state
-                .source_refs
-                .get(&path)
-                .copied()
-                .unwrap_or(1)
-                .saturating_sub(1);
-            if left > 0 {
-                state.source_refs.insert(path, left);
-            } else {
-                state.source_refs.remove(&path);
-                let _ = fs::remove_file(&path);
-            }
-        }
+        let external = out.external;
+        Self::release_source_path(&mut state, path, external);
         drop(state);
         self.save_queue();
         self.notify();
@@ -1570,6 +1773,7 @@ impl DirectService {
                 let from = inc.from.clone();
                 let id = inc.id.clone();
                 let tmp = inc.tmp_path.clone();
+                tracing::warn!(id = %id, name = %inc.name, bytes_done = inc.bytes_done, tmp = %tmp.display(), %error, "直发写入失败");
                 state.incoming.remove(&id);
                 let _ = fs::remove_file(tmp);
                 (false, None, Some((from, id, error)), None)
@@ -1597,6 +1801,7 @@ impl DirectService {
                 let created_at = inc.created_at;
                 state.incoming.remove(&item_id);
                 if actual != expected {
+                    tracing::warn!(id = %item_id, name = %name, size, "直发文件校验失败");
                     let _ = fs::remove_file(&tmp_path);
                     (
                         false,
@@ -1625,6 +1830,7 @@ impl DirectService {
                                 (true, None, None, Some((from, item_id, item)))
                             }
                             Err(e) => {
+                                tracing::warn!(id = %item_id, name = %name, size, tmp = %tmp_path.display(), target = %final_path.display(), external, tail = %err_tail(&e), "直发落盘失败");
                                 let _ = fs::remove_file(&tmp_path);
                                 (
                                     false,
@@ -1635,6 +1841,7 @@ impl DirectService {
                             }
                         },
                         Err(e) => {
+                            tracing::warn!(id = %item_id, name = %name, size, dir = %dir.display(), tail = %err_tail(&e), "直发落盘失败:找不到落点");
                             let _ = fs::remove_file(&tmp_path);
                             (
                                 false,
@@ -1681,12 +1888,13 @@ impl DirectService {
                     runtime: None,
                 },
             );
-            self.notify();
+            // 还没收齐:只是进度推进,按节流推帧即可(收尾那次仍走 notify)。
+            self.notify_progress();
             return;
         }
         if finished {
             if let Some((_from, item_id, item)) = item {
-                tracing::info!(id = %item_id, name = %item.name.clone().unwrap_or_default(), "直发文件已落盘");
+                tracing::info!(id = %item_id, name = %item.name.clone().unwrap_or_default(), size = item.size, external = ?item.external, path = %item.path, "直发文件已落盘");
             }
             send_control(
                 link,
@@ -1793,9 +2001,10 @@ impl DirectService {
                 }
                 let used: u64 = {
                     let state = self.lock();
-                    state.items.iter().map(|i| i.size).sum()
+                    inbox_used_bytes(&state.items)
                 };
                 if used + size > INBOX_QUOTA_BYTES {
+                    tracing::warn!(id = %id, from = %from, size, used, "直发拒收提议:收件箱空间不足");
                     send_control(
                         link,
                         ControlMessage::DirectResult {
@@ -1811,9 +2020,35 @@ impl DirectService {
                     );
                     return;
                 }
+                // 单文件已到 10GB 级别:确认收下之前先量盘,别等用户点了「接收」才报 ENOSPC。
+                // `free_bytes_at` 返回 None(平台不支持 / 路径暂不可读)时放行 ——
+                // 守卫不能因为自己读不到而比没有守卫更糟。
+                if let Some(free) = free_bytes_at(&self.tmp_dir) {
+                    if free < size + DISK_GUARD_MIN_FREE_BYTES {
+                        tracing::warn!(id = %id, from = %from, size, free, need = size + DISK_GUARD_MIN_FREE_BYTES, "直发拒收提议:磁盘不足");
+                        send_control(
+                            link,
+                            ControlMessage::DirectResult {
+                                id,
+                                from_device_id: String::new(),
+                                ok: false,
+                                error: Some(format!(
+                                    "本机磁盘可用空间不足(需约 {} 空闲)",
+                                    syncx_core::fmt_bytes(size + DISK_GUARD_MIN_FREE_BYTES)
+                                )),
+                                version: None,
+                                hostname: None,
+                                platform: None,
+                                runtime: None,
+                            },
+                        );
+                        return;
+                    }
+                }
                 let safe_name = safe_file_name(&name);
                 let batch = batch_id.filter(|b| is_safe_id(b));
                 let tmp_path = self.tmp_dir.join(format!("in-{id}"));
+                tracing::info!(id = %id, from = %from, name = %safe_name, size, batch = ?batch, "直发收到提议");
                 let inc = Incoming {
                     id: id.clone(),
                     from: from.clone(),
@@ -1915,6 +2150,8 @@ impl DirectService {
                         out.inflight.remove(&s);
                     }
                 }
+                // 锁已放开:notify 自己要再拿一次锁,持锁调用会自锁死。
+                self.notify_progress();
                 self.pump(&id);
             }
             ControlMessage::DirectResult { id, ok, error, .. } => {
@@ -2241,6 +2478,11 @@ impl DirectService {
                 || (state_kind == InState::Transferring
                     && now - last_progress > STALL_TIMEOUT_MS);
             if expired {
+                if state_kind == InState::Paused {
+                    tracing::info!(id = %id, "直发接收半截过期清理");
+                } else {
+                    tracing::warn!(id = %id, "直发接收停滞清理");
+                }
                 self.cleanup_incoming(&id);
             }
         }
@@ -2340,21 +2582,8 @@ impl DirectService {
                 out.paused_at = Some(now_ms());
                 continue;
             }
-            let path = out.source_path.take();
-            if let Some(path) = path {
-                let left = state
-                    .source_refs
-                    .get(&path)
-                    .copied()
-                    .unwrap_or(1)
-                    .saturating_sub(1);
-                if left > 0 {
-                    state.source_refs.insert(path, left);
-                } else {
-                    state.source_refs.remove(&path);
-                    let _ = fs::remove_file(&path);
-                }
-            }
+            let (path, external) = (out.source_path.take(), out.external);
+            Self::release_source_path(&mut state, path, external);
         }
         // 台账要在清空通道台账之前写:它只读 outgoing/incoming,与通道无关,
         // 但把它放在这里能保证「关停前最后一份状态」一定落了盘。
@@ -2633,6 +2862,7 @@ mod tests {
                 data.len() as u64,
                 &digest,
                 None,
+                false,
                 Some(to_b),
             )
             .expect("发起应成功");
@@ -2663,6 +2893,190 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(!source.exists(), "暂存文件应在完成后删掉");
+    }
+
+    /// 按本机路径发送(external):传完不删用户文件,收件箱台账里带 external 标记。
+    #[test]
+    fn external_file_survives_completed_transfer() {
+        let a_dir = temp_dir("ext-a");
+        let b_dir = temp_dir("ext-b");
+        let a = DirectService::new(&a_dir, Arc::new(|_| None), Arc::new(|| {}));
+        let b = DirectService::new(&b_dir, Arc::new(|_| None), Arc::new(|| {}));
+        let (to_b, _to_a) = wire_pair(Arc::clone(&a), Arc::clone(&b));
+
+        let source = a_dir.join("installer.dmg");
+        let data: Vec<u8> = (0..(DIRECT_CHUNK_BYTES + 33))
+            .map(|i| (i % 241) as u8)
+            .collect();
+        fs::write(&source, &data).unwrap();
+        let digest = hex::encode(Sha256::digest(&data));
+
+        let (id, queued) = a
+            .send_file(
+                "B",
+                "installer.dmg",
+                &source,
+                data.len() as u64,
+                &digest,
+                None,
+                true,
+                Some(to_b),
+            )
+            .expect("按路径发送应成功");
+        assert!(!queued);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while b.snapshot()["pending"].as_array().map(Vec::len) != Some(1) {
+            assert!(std::time::Instant::now() < deadline, "提议没到 B");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(b.reply(&id, true, None, None));
+        while b.snapshot()["inbox"].as_array().map(Vec::len) != Some(1) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "文件没落进 B 的收件箱"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        while a.snapshot()["transfers"][0]["state"] != "done" {
+            assert!(std::time::Instant::now() < deadline, "A 没收到完成回执");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // 关键差别:external 的文件归用户所有,传完照旧在原处。
+        assert!(source.exists(), "按路径发送不得删除用户本机文件");
+        let arrived = fs::read(b_dir.join("inbox/files/installer.dmg")).expect("应已落盘");
+        assert!(arrived == data, "字节必须与源一致");
+    }
+
+    /// 离线 / 超限的拒绝口径:external 的离线原因优先于大文件排队上限。
+    #[test]
+    fn offline_send_rejects_external_and_oversize() {
+        let dir = temp_dir("offline-limit");
+        let service = DirectService::new(&dir, Arc::new(|_| None), Arc::new(|| {}));
+        let sha = "a".repeat(64);
+        let source = dir.join("payload.bin");
+        fs::write(&source, b"x").unwrap();
+
+        let err = service
+            .send_file("B", "payload.bin", &source, 1, &sha, None, true, None)
+            .expect_err("external 离线必须拒绝");
+        assert!(err.contains("按本机路径发送需要对方在线"), "{err}");
+
+        let err = service
+            .send_file(
+                "B",
+                "big.bin",
+                &source,
+                QUEUE_MAX_BYTES + 1,
+                &sha,
+                None,
+                false,
+                None,
+            )
+            .expect_err("超过排队上限必须拒绝");
+        assert!(err.contains("需要对方在线才能发送"), "{err}");
+
+        let err = service
+            .send_file(
+                "B",
+                "huge.bin",
+                &source,
+                MAX_FILE_BYTES + 1,
+                &sha,
+                None,
+                false,
+                None,
+            )
+            .expect_err("超过 10GB 必须拒绝");
+        assert!(err.contains("文件大小必须在"), "{err}");
+
+        let err = service
+            .send_file("B", "zero.bin", &source, 0, &sha, None, false, None)
+            .expect_err("空文件必须拒绝");
+        assert!(err.contains("文件大小必须在"), "{err}");
+    }
+
+    /// 快照要向 web 宣告 10GB 上限与「按路径发送」能力。
+    #[test]
+    fn snapshot_declares_10gb_and_path_send() {
+        let dir = temp_dir("caps");
+        let service = DirectService::new(&dir, Arc::new(|_| None), Arc::new(|| {}));
+        let snap = service.snapshot();
+        assert_eq!(snap["maxFileBytes"], MAX_FILE_BYTES);
+        assert_eq!(snap["sendByPath"], true);
+    }
+
+    fn mk_item(kind: &str, size: u64, external: Option<bool>) -> Item {
+        Item {
+            kind: kind.into(),
+            id: "df-x".into(),
+            from: "B".into(),
+            created_at: 0,
+            size,
+            path: "/tmp/x".into(),
+            name: None,
+            sha256: None,
+            preview: None,
+            external,
+        }
+    }
+
+    /// 收件箱配额只算 daemon 自己保管的内容;另存到用户目录的不占额度。
+    #[test]
+    fn inbox_quota_ignores_external_items() {
+        let items = vec![
+            mk_item("file", 100, None),
+            mk_item("file", 200, Some(false)),
+            mk_item("file", 1_000, Some(true)),
+            mk_item("text", 50, None),
+        ];
+        assert_eq!(
+            inbox_used_bytes(&items),
+            350,
+            "另存到用户目录的文件不占收件箱配额"
+        );
+    }
+
+    /// 台账里的过期 external 记录:条目丢弃,但用户文件一个字节都不能动。
+    #[test]
+    fn stale_external_resume_keeps_user_file() {
+        let dir = temp_dir("resume-ext-stale");
+        let inbox = dir.join("inbox");
+        fs::create_dir_all(&inbox).unwrap();
+        let user_file = dir.join("user-keep.bin");
+        fs::write(&user_file, b"keep").unwrap();
+
+        let old = now_ms() - RESUME_TTL_MS - 1_000;
+        let ledger = ResumeFile {
+            v: 1,
+            outgoing: vec![ResumeOut {
+                id: "df-stale".into(),
+                device_id: "B".into(),
+                name: "user-keep.bin".into(),
+                size: 10,
+                sha256: "c".repeat(64),
+                source_path: user_file.to_string_lossy().to_string(),
+                created_at: old,
+                bytes_done: 0,
+                paused_at: old,
+                batch_id: None,
+                external: true,
+            }],
+            incoming: Vec::new(),
+        };
+        fs::write(
+            inbox.join("resume.json"),
+            serde_json::to_string(&ledger).unwrap(),
+        )
+        .unwrap();
+
+        let service = DirectService::new(&dir, Arc::new(|_| None), Arc::new(|| {}));
+        assert_eq!(
+            service.snapshot()["transfers"].as_array().map(Vec::len),
+            Some(0),
+            "过期条目应丢弃"
+        );
+        assert!(user_file.exists(), "过期清理不得删用户本机文件");
     }
 
     /// 文本直发:对端直接落收件箱并回执,发送侧转 done。
@@ -2765,6 +3179,7 @@ mod tests {
                 data.len() as u64,
                 &digest,
                 None,
+                false,
                 Some(link.clone()),
             )
             .unwrap();

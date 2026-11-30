@@ -41,7 +41,9 @@
 
 ## 直发(设备间发文本 / 文件,ADR-0028)
 
-主体已落地(Node 后端,见 README「设备间直发」),三项全部完成:
+主体已落地(Node 后端,见 README「设备间直发」),下列各项均已完成:
+
+- [x] **10GB 单文件与按本机路径发送**(2026-11-27):单文件上限 100MB→10GB、收件箱配额 512MB→12GB(另存到用户目录的回执不计)、HTTP 上传/下载改流式(内存常量)、三处 256MB 量盘守卫;新增 `POST /api/direct/send-path`(提权门 + realpath + 流式指纹 + mtime/大小复核)直发本机路径,`external` 只读不删、不进离线队列。Node / Rust / MoonBit 三端同口径;zip 打包上限仍为 100MB(ADR-0028 第 17 条)。
 
 - [x] **多文件打包成单个压缩包**:做成可选开关(默认仍是成组逐条投送),只打包不压缩、包体沿用 100MB 上限;实现见 ADR-0028 第 16 条。
 - [x] **移植到 Rust 后端**:`direct-*` 控制消息 + 二进制帧 kind 3 + `/api/direct` 路由 + 收件箱落盘(`syncx-cli` 的 `DirectService`)。线上格式由 Node 生成的 fixture 双向对拍(`test/direct-wire.test.ts` + `rust/crates/syncx-net/tests/direct_wire.rs`)。2026-11-27 补完 `resume.json` 跨重启续传与 `/api/direct/zip` 打包,Rust 与 Node 已完全对齐。

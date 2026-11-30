@@ -34,12 +34,16 @@ const DIRECT_WINDOW : Int64 = 4
 pub const DIRECT_MAX_TEXT_BYTES : Int64 = 64L * 1024L
 
 ///|
-/// 单文件上限 100MB:超过请走共享目录(那是为大数据量设计的路径)。
-pub const DIRECT_MAX_FILE_BYTES : Int64 = 100L * 1024L * 1024L
+/// 单文件上限 10GB(2026-11 放开,沿用同一套分片协议:256KB 一片 = 40960 片,
+/// 账本与进度都还能用普通整数)。内存不随文件大小涨:发送在途窗口 4 片、
+/// 接收乱序缓存 32 片,正文始终流式读写。
+pub const DIRECT_MAX_FILE_BYTES : Int64 = 10L * 1024L * 1024L * 1024L
 
 ///|
 /// 收件箱软配额:超出后拒绝新入站,避免把 daemon 数据目录撑爆。
-const DIRECT_INBOX_QUOTA_BYTES : Int64 = 512L * 1024L * 1024L
+/// 必须 ≥ 单文件上限,否则最大文件永远进不来;12GB = 一个 10GB 文件 + 2GB 余量。
+/// 只统计本机留存的条目 —— 按本机路径发出的 external 回执不占收件箱,不计。
+const DIRECT_INBOX_QUOTA_BYTES : Int64 = 12L * 1024L * 1024L * 1024L
 
 ///|
 /// 提议等待用户确认的时限(2 分钟,允许对方起身去点)。
@@ -199,4 +203,25 @@ pub(all) struct DirectTransfer {
 pub(all) struct DirectSendAck {
   id : String
   queued : Bool
+}
+
+///|
+/// 字节数的展示文案(B / KB / MB / GB,一位小数),与 Node `fmtBytes` 同口径。
+/// 用户看到的限额提示必须和常量同源:写死「100MB」那种文案,常量一改就成了谎话。
+pub fn fmt_bytes(n : Int64) -> String {
+  if n < 1024L {
+    return "\{n} B"
+  }
+  let mut unit = 1024L
+  let mut label = "KB"
+  if n >= 1024L * 1024L * 1024L {
+    unit = 1024L * 1024L * 1024L
+    label = "GB"
+  } else if n >= 1024L * 1024L {
+    unit = 1024L * 1024L
+    label = "MB"
+  }
+  // 十分位整数运算:四舍五入到 0.1,不让浮点尾数渗进用户文案。
+  let tenths = (n * 10L + unit / 2L) / unit
+  "\{tenths / 10L}.\{tenths % 10L} \{label}"
 }

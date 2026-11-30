@@ -121,8 +121,12 @@ async test "direct: 文本闭环 —— 对端入箱、预览、正文、删除"
   assert_eq(json_str(json_field(inbox[0], "from")), "DEV-A")
   let item_id = json_str(json_field(inbox[0], "id"))
   assert_true(item_id != "")
+  // content 只给落盘位置(正文不进内存):测试自己读回来
   let content = match b.content(item_id) {
-    Some((_, data)) => @utf8.decode_lossy(data)
+    Some((_, path, size)) => {
+      assert_eq(size, @utf8.encode("你好，直发。").length().to_int64())
+      @fs.read_file(path).text() catch { _ => abort("收件箱条目取不到正文") }
+    }
     None => abort("收件箱条目取不到正文")
   }
   assert_eq(content, "你好，直发。")
@@ -254,8 +258,13 @@ async test "direct: 文件分片闭环 —— 提议/接受/分片/累积水位/
   assert_eq(json_str(json_field(inbox[0], "name")), "季度报表.xlsx")
   assert_eq(json_str(json_field(inbox[0], "sha256")), sha256)
   let item_id = json_str(json_field(inbox[0], "id"))
+  // content 只给落盘位置:大小以盘上实测为准,正文由测试自己读回
   let received = match b.content(item_id) {
-    Some((_, data)) => data
+    Some((_, path, size)) => {
+      assert_eq(size, content.length().to_int64())
+      // &Data 只有 to_bytes 系列方法,按字节比对先取 binary
+      (@fs.read_file(path) catch { _ => abort("收件箱文件取不到正文") }).binary()
+    }
     None => abort("收件箱文件取不到正文")
   }
   assert_eq(received.length(), content.length())
@@ -273,4 +282,191 @@ async test "direct: 文件分片闭环 —— 提议/接受/分片/累积水位/
     }
   }
   assert_true(done)
+}
+
+///|
+test "direct: fmt_bytes 与 Node fmtBytes 同口径" {
+  assert_eq(@direct.fmt_bytes(512L), "512 B")
+  assert_eq(@direct.fmt_bytes(1024L), "1.0 KB")
+  assert_eq(@direct.fmt_bytes(1024L * 1024L), "1.0 MB")
+  assert_eq(@direct.fmt_bytes(512L * 1024L * 1024L), "512.0 MB")
+  assert_eq(@direct.fmt_bytes(10L * 1024L * 1024L * 1024L), "10.0 GB")
+}
+
+///|
+async test "direct: send_file 拒绝口径(路径发送需在线 / 10GB 上限 / 离线 512MB 上限)" {
+  let sha = @lib.bytes_to_hex(@lib.sha256(@utf8.encode("x")))
+  let link = FakeLink::new()
+  let service = @direct.DirectService::new("/tmp/syncx-mb-direct-cap") catch {
+    _ => panic()
+  }
+  // 按本机路径发送:路径可能在离线排队期间失效,必须当场要求在线
+  match service.send_file("DEV-B", "installer.dmg", "/tmp/x", 1L, sha, None, external=true) {
+    Ok(_) => abort("external 离线发送不该成功")
+    Err(message) => assert_eq(message, "按本机路径发送需要对方在线")
+  }
+  // 离线普通文件:排队上限 512MB
+  match service.send_file(
+    "DEV-B",
+    "big.bin",
+    "/tmp/x",
+    @direct.DIRECT_QUEUE_MAX_BYTES + 1L,
+    sha,
+    None,
+  ) {
+    Ok(_) => abort("离线超 512MB 不该排队")
+    Err(message) => assert_eq(message, "超过 512.0 MB 的文件需要对方在线才能发送")
+  }
+  // 单文件上限 10GB 与在线与否无关
+  match service.send_file(
+    "DEV-B",
+    "huge.bin",
+    "/tmp/x",
+    @direct.DIRECT_MAX_FILE_BYTES + 1L,
+    sha,
+    Some(link.transport()),
+  ) {
+    Ok(_) => abort("超 10GB 不该通过")
+    Err(message) => assert_eq(message, "文件大小必须在 1 字节 ~ 10.0 GB 之间")
+  }
+  match service.send_file("DEV-B", "empty.bin", "/tmp/x", 0L, sha, None) {
+    Ok(_) => abort("0 字节不该通过")
+    Err(message) => assert_eq(message, "文件大小必须在 1 字节 ~ 10.0 GB 之间")
+  }
+}
+
+///|
+async test "direct: 快照申报 10GB 上限与按路径发送能力" {
+  let service = @direct.DirectService::new("/tmp/syncx-mb-direct-caps") catch {
+    _ => panic()
+  }
+  let snap = service.snapshot_json()
+  match json_field(snap, "maxFileBytes") {
+    Some(@json.Number(n, ..)) => assert_eq(n.to_int64(), @direct.DIRECT_MAX_FILE_BYTES)
+    _ => abort("快照缺少 maxFileBytes")
+  }
+  assert_true(json_field(snap, "sendByPath") is Some(True))
+  assert_true(json_field(snap, "zip") is Some(False))
+}
+
+///|
+async test "direct: 按路径发送完成后保留用户本机文件" {
+  let root_a = direct_fresh_root("xa")
+  let root_b = direct_fresh_root("xb")
+  let link_ab = FakeLink::new()
+  let link_ba = FakeLink::new()
+  let a = @direct.DirectService::new(root_a) catch { _ => panic() }
+  let b = @direct.DirectService::new(root_b) catch { _ => panic() }
+  // 一片多一点 = 两片,证明 external 也走真分片而不是整份内存
+  let content = @utf8.encode(
+    "a".repeat((@direct.DIRECT_CHUNK_BYTES + 33L).to_int()),
+  )
+  let sha256 = @lib.bytes_to_hex(@lib.sha256(content))
+  let source = "\{root_a}/installer.dmg"
+  @fs.write_file(source, content)
+  let ack = match a.send_file(
+    "DEV-B",
+    "installer.dmg",
+    source,
+    content.length().to_int64(),
+    sha256,
+    Some(link_ab.transport()),
+    external=true,
+  ) {
+    Ok(ack) => ack
+    Err(message) => abort("send_file 失败:\{message}")
+  }
+  let mut offer : @net.ControlMessage? = None
+  for frame in link_ab.controls {
+    match frame {
+      @net.DirectFileOffer(..) => offer = Some(frame)
+      _ => ()
+    }
+  }
+  let offer = match offer {
+    Some(offer) => offer
+    None => abort("A 没发出 direct-file-offer")
+  }
+  b.handle_control(offer, "DEV-A", link_ba.transport()) catch { _ => () }
+  assert_true(b.reply(ack.id, true, link_ba.transport()) catch { _ => false })
+  let mut reply : @net.ControlMessage? = None
+  for frame in link_ba.controls {
+    match frame {
+      @net.DirectReply(..) => reply = Some(frame)
+      _ => ()
+    }
+  }
+  let reply = match reply {
+    Some(reply) => reply
+    None => abort("B 没回 direct-reply")
+  }
+  a.handle_control(reply, "DEV-B", link_ab.transport()) catch { _ => () }
+  assert_eq(link_ab.chunks.length(), 2)
+  for i in 0..<link_ab.chunks.length() {
+    let (id, seq, data) = link_ab.chunks[i]
+    b.handle_chunk(chunk_header(id, seq), data, "DEV-A", link_ba.transport()) catch {
+      _ => ()
+    }
+    for frame in link_ba.controls {
+      match frame {
+        @net.DirectAck(..) | @net.DirectResult(..) =>
+          a.handle_control(frame, "DEV-B", link_ab.transport()) catch { _ => () }
+        _ => ()
+      }
+    }
+    link_ba.controls.clear()
+  }
+  // 用户本机文件事后还在,且逐字节没被动过
+  assert_true(@fs.exists(source))
+  let kept = (@fs.read_file(source) catch { _ => abort("用户文件被删了") }).binary()
+  assert_eq(kept.length(), content.length())
+  // 对端确实收全了
+  let inbox = json_array_field(b.snapshot_json(), "inbox")
+  assert_eq(inbox.length(), 1)
+  let item_id = json_str(json_field(inbox[0], "id"))
+  let received = match b.content(item_id) {
+    Some((_, path, size)) => {
+      assert_eq(size, content.length().to_int64())
+      // &Data 只有 to_bytes 系列方法,按字节比对先取 binary
+      (@fs.read_file(path) catch { _ => abort("收件箱文件取不到正文") }).binary()
+    }
+    None => abort("收件箱文件取不到正文")
+  }
+  assert_eq(received.length(), content.length())
+}
+
+///|
+async test "direct: 过期 external 台账不删用户文件" {
+  let cfg = direct_fresh_root("xr")
+  let user_file = "\{cfg}/user-installer.dmg"
+  let data = @utf8.encode("用户本机文件,过期清理也不许碰")
+  @fs.write_file(user_file, data)
+  // 建一次目录结构,再塞一份「已过期但 external」的台账
+  let _ = @direct.DirectService::new(cfg) catch { _ => panic() }
+  let entry : Map[String, Json] = Map([])
+  entry.set("id", Json::string("out-stale"))
+  entry.set("deviceId", Json::string("DEV-B"))
+  entry.set("name", Json::string("user-installer.dmg"))
+  entry.set("size", Json::number(4096.0, repr="4096"))
+  entry.set("sha256", Json::string(@lib.bytes_to_hex(@lib.sha256(data))))
+  entry.set("sourcePath", Json::string(user_file))
+  entry.set("createdAt", Json::number(1.0, repr="1"))
+  entry.set("bytesDone", Json::number(256.0, repr="256"))
+  entry.set(
+    "pausedAt",
+    Json::number(
+      (@async.now() - @direct.DIRECT_RESUME_TTL_MS - 1000L).to_double(),
+    ),
+  )
+  entry.set("external", Json::boolean(true))
+  let empty : Array[Json] = []
+  let ledger : Map[String, Json] = Map([])
+  ledger.set("v", Json::number(1.0, repr="1"))
+  ledger.set("outgoing", Json::array([Json::object(entry)]))
+  ledger.set("incoming", Json::array(empty))
+  @fs.write_file("\{cfg}/inbox/resume.json", Json::object(ledger).stringify())
+  // 重启后过期续传被丢弃,但用户文件必须原地未动
+  let revived = @direct.DirectService::new(cfg) catch { _ => panic() }
+  assert_eq(json_array_field(revived.snapshot_json(), "transfers").length(), 0)
+  assert_true(@fs.exists(user_file))
 }

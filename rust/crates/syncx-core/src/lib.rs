@@ -30,3 +30,19 @@ pub const FORMAT_VERSION: u64 = 1;
 pub fn version_string() -> &'static str {
     env!("SYNCX_VERSION")
 }
+
+/// 用户可见的字节数文案,与 Node 的 `fmtBytes`(直发错误文案)同口径。
+///
+/// 直发单文件上限已到 10GB 级,只写 MB 会让「1 字节 ~ 100 MB」这类提示谎报额度;
+/// 四档(B/KB/MB/GB)统一保留一位小数,三个后端的提示才能逐字对齐。
+pub fn fmt_bytes(n: u64) -> String {
+    if n < 1024 {
+        format!("{n} B")
+    } else if n < 1024 * 1024 {
+        format!("{:.1} KB", n as f64 / 1024.0)
+    } else if n < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", n as f64 / 1024.0 / 1024.0)
+    } else {
+        format!("{:.1} GB", n as f64 / 1024.0 / 1024.0 / 1024.0)
+    }
+}

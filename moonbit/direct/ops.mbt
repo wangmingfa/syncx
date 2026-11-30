@@ -5,12 +5,16 @@
 
 ///|
 /// 释放一笔投送对暂存文件的引用;只有群发的最后一笔才真正删文件。
+/// external(用户本机路径)的文件只是借来读一遍,还回去即可,绝不删。
 async fn DirectService::release_source(self : DirectService, out : Outgoing) -> Unit {
   let path = match out.source_path {
     Some(path) => path
     None => return
   }
   out.source_path = None
+  if out.external {
+    return
+  }
   let left = self.source_refs.get(path).unwrap_or(1) - 1
   if left > 0 {
     self.source_refs.set(path, left)
@@ -106,6 +110,16 @@ async fn DirectService::cancel_outgoing(
   // 排队项失败/超时也要从台账里划掉,否则重启后又把它捞回来。
   self.save_queue()
   self.save_resume()
+  @log.warn(
+    "直发发送中止 id={Id} to={To} name={Name} size={Size} reason={Reason}",
+    [
+      Json::string(out.id),
+      Json::string(out.device_id),
+      Json::string(out.name.unwrap_or("")),
+      Json::number(out.size.to_double()),
+      Json::string(error),
+    ],
+  )
   if out.state == "failed" {
     match tx {
       Some(tx) => {
@@ -152,11 +166,45 @@ async fn DirectService::finish_outgoing(
   self.release_source(out)
   self.save_queue()
   self.save_resume()
+  if ok {
+    @log.info(
+      "直发发送完成 id={Id} to={To} name={Name} size={Size} bytesDone={Bytes}",
+      [
+        Json::string(out.id),
+        Json::string(out.device_id),
+        Json::string(out.name.unwrap_or("")),
+        Json::number(out.size.to_double()),
+        Json::number(out.bytes_done.to_double()),
+      ],
+    )
+  } else {
+    @log.warn(
+      "直发发送失败 id={Id} to={To} name={Name} size={Size} bytesDone={Bytes} error={Error}",
+      [
+        Json::string(out.id),
+        Json::string(out.device_id),
+        Json::string(out.name.unwrap_or("")),
+        Json::number(out.size.to_double()),
+        Json::number(out.bytes_done.to_double()),
+        Json::string(out.error.unwrap_or("")),
+      ],
+    )
+  }
 }
 
 ///|
 /// 入站投送清理:关句柄、丢乱序缓存、删半截文件、摘台账。
 async fn DirectService::cleanup_incoming(self : DirectService, inc : Incoming) -> Unit {
+  @log.debug(
+    "直发丢弃入站 id={Id} name={Name} state={State} bytesDone={Bytes} tmp={Tmp}",
+    [
+      Json::string(inc.id),
+      Json::string(inc.name),
+      Json::string(inc.state),
+      Json::number(inc.bytes_done.to_double()),
+      Json::string(inc.tmp_path),
+    ],
+  )
   match inc.fd {
     Some(fd) => {
       fd.close()
@@ -186,6 +234,15 @@ async fn DirectService::pause_incoming(self : DirectService, inc : Incoming) -> 
   inc.hash = None
   inc.state = "paused"
   inc.paused_at = Some(now_ms())
+  @log.info(
+    "直发接收暂停 id={Id} from={From} name={Name} bytesDone={Bytes}",
+    [
+      Json::string(inc.id),
+      Json::string(inc.from),
+      Json::string(inc.name),
+      Json::number(inc.bytes_done.to_double()),
+    ],
+  )
   self.save_resume()
 }
 
@@ -204,6 +261,15 @@ async fn DirectService::pause_outgoing(self : DirectService, out : Outgoing) -> 
   out.resuming = true
   out.paused_at = Some(now_ms())
   out.error = None
+  @log.info(
+    "直发发送暂停 id={Id} to={To} name={Name} bytesDone={Bytes}",
+    [
+      Json::string(out.id),
+      Json::string(out.device_id),
+      Json::string(out.name.unwrap_or("")),
+      Json::number(out.bytes_done.to_double()),
+    ],
+  )
   self.save_resume()
 }
 
@@ -264,6 +330,16 @@ async fn DirectService::resume_incoming(
   inc.last_progress_at = now_ms()
   // 已经接上了:从台账里撤掉,别让重启后的自己以为它还停在那儿。
   self.save_resume()
+  @log.info(
+    "直发续传接上 id={Id} from={From} name={Name} offset={Offset} size={Size}",
+    [
+      Json::string(inc.id),
+      Json::string(from),
+      Json::string(inc.name),
+      Json::number(offset.to_double()),
+      Json::number(inc.size.to_double()),
+    ],
+  )
   let _ = (tx.control)(
     @net.ControlMessage::DirectReply(
       id=inc.id,
@@ -390,7 +466,9 @@ fn DirectService::check_queue_room(self : DirectService, extra_bytes : Int64) ->
     return Some("离线排队已满(\{DIRECT_MAX_QUEUED} 条),请等设备上线或先取消一些")
   }
   if bytes + extra_bytes > DIRECT_QUEUE_MAX_BYTES {
-    return Some("离线排队的文件总量已满(512 MB),请等设备上线或先取消一些")
+    return Some(
+      "离线排队的文件总量已满(\{fmt_bytes(DIRECT_QUEUE_MAX_BYTES)}),请等设备上线或先取消一些",
+    )
   }
   None
 }
@@ -471,6 +549,15 @@ async fn DirectService::write_sequential(
     inc.buffered.remove(inc.next_seq)
     let written = fd.write_at(body.exact_view(), position=inc.bytes_done) catch {
       e => {
+        @log.warn(
+          "直发写入失败 id={Id} name={Name} bytesDone={Bytes} tmp={Tmp} error=\{e}",
+          [
+            Json::string(inc.id),
+            Json::string(inc.name),
+            Json::number(inc.bytes_done.to_double()),
+            Json::string(inc.tmp_path),
+          ],
+        )
         let _ = (tx.control)(
           @net.ControlMessage::DirectCancel(
             id=inc.id,
@@ -513,6 +600,14 @@ async fn DirectService::write_sequential(
   inc.fd = None
   let digest = hash.hex()
   if digest != inc.sha256 {
+    @log.warn(
+      "直发文件校验失败 id={Id} name={Name} size={Size}",
+      [
+        Json::string(inc.id),
+        Json::string(inc.name),
+        Json::number(inc.size.to_double()),
+      ],
+    )
     let _ = (tx.control)(
       @net.ControlMessage::DirectResult(
         id=inc.id,
@@ -531,6 +626,17 @@ async fn DirectService::write_sequential(
   let final_path = unique_file_path(inc.name, inc.save_dir.unwrap_or(self.files_dir))
   @fs.rename(inc.tmp_path, final_path) catch {
     e => {
+      @log.warn(
+        "直发落盘失败 id={Id} name={Name} size={Size} tmp={Tmp} final={Final} saveDir={SaveDir} error=\{e}",
+        [
+          Json::string(inc.id),
+          Json::string(inc.name),
+          Json::number(inc.size.to_double()),
+          Json::string(inc.tmp_path),
+          Json::string(final_path),
+          Json::string(inc.save_dir.unwrap_or("")),
+        ],
+      )
       let _ = (tx.control)(
         @net.ControlMessage::DirectResult(
           id=inc.id,
@@ -547,6 +653,16 @@ async fn DirectService::write_sequential(
       return
     }
   }
+  @log.info(
+    "直发文件已落盘 id={Id} name={Name} size={Size} saveDir={SaveDir} path={Path}",
+    [
+      Json::string(inc.id),
+      Json::string(inc.name),
+      Json::number(inc.size.to_double()),
+      Json::string(inc.save_dir.unwrap_or("")),
+      Json::string(final_path),
+    ],
+  )
   self.items.insert(
     0,
     FileItem({

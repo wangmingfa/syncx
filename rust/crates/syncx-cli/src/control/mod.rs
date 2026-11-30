@@ -1461,7 +1461,7 @@ impl ControlOps for RuntimeOps {
         Ok(self.direct.snapshot())
     }
 
-    fn direct_content(&self, id: &str) -> OpResult<(Value, Vec<u8>)> {
+    fn direct_content(&self, id: &str) -> OpResult<(Value, PathBuf, u64)> {
         self.direct
             .content(id)
             .ok_or_else(|| OpError::Failed("收件箱条目不存在".to_string()))
@@ -1528,33 +1528,36 @@ impl ControlOps for RuntimeOps {
         Ok(body)
     }
 
+    /// 逐台投送一份**已经落盘**的文件。
+    ///
+    /// 路由层先把请求体/本机路径解析成文件,再由这里发起提议 —— 10GB 级不允许再经过
+    /// 一次内存。`external` = 文件属于用户(按本机路径发送):daemon 只借读,发不出去
+    /// 也不许删;上传路径传 `false`,暂存归 daemon,一笔都没发出去就地回收。
     fn direct_send_file(
         &self,
         device_ids: &[String],
         name: &str,
         size: u64,
-        bytes: &[u8],
+        path: &Path,
+        sha256: &str,
         batch: Option<&str>,
+        external: bool,
     ) -> OpResult<Value> {
-        if bytes.len() as u64 != size {
+        if size == 0 || size > direct::MAX_FILE_BYTES {
+            return Err(OpError::Failed(format!(
+                "文件大小必须在 1 字节 ~ {} 之间",
+                syncx_core::fmt_bytes(direct::MAX_FILE_BYTES)
+            )));
+        }
+        // 声明大小必须与盘上文件一致:路由已按流式字节核对过,这里是最后一道兜底 ——
+        // 大小对不上时发出去的提议与内容会永久对不上,而且没人会再回头发现。
+        let actual = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if actual != size {
+            if !external {
+                let _ = std::fs::remove_file(path);
+            }
             return Err(OpError::Failed("上传内容与声明大小不一致".to_string()));
         }
-        if size == 0 || size > direct::MAX_FILE_BYTES {
-            return Err(OpError::Failed(
-                "文件大小必须在 1 ~ 100 MB 之间".to_string(),
-            ));
-        }
-        let digest = {
-            let mut hasher = Sha256::new();
-            hasher.update(bytes);
-            hex::encode(hasher.finalize())
-        };
-        let staging_dir = self.config_dir.join("inbox").join(".tmp");
-        std::fs::create_dir_all(&staging_dir)
-            .map_err(|e| OpError::Failed(format!("创建暂存目录失败:{e}")))?;
-        let staging = staging_dir.join(format!("out-{}", hex::encode(rand::random::<[u8; 8]>())));
-        std::fs::write(&staging, bytes)
-            .map_err(|e| OpError::Failed(format!("暂存待发文件失败:{e}")))?;
 
         let mut results: Vec<Value> = Vec::new();
         let mut started = false;
@@ -1563,10 +1566,11 @@ impl ControlOps for RuntimeOps {
             match self.direct.send_file(
                 device,
                 name,
-                &staging,
+                path,
                 size,
-                &digest,
+                sha256,
                 batch,
+                external,
                 link,
             ) {
                 Ok((id, queued)) => {
@@ -1581,9 +1585,9 @@ impl ControlOps for RuntimeOps {
             }
         }
         // 一笔都没发出去时没有服务接管暂存文件,这里自己清理;否则由直发服务
-        // 按引用计数在最后一笔结束时删。
-        if !started {
-            let _ = std::fs::remove_file(&staging);
+        // 按引用计数在最后一笔结束时删。external 是用户的文件,任何情况都不能删。
+        if !started && !external {
+            let _ = std::fs::remove_file(path);
         }
         let first_id = results
             .iter()
@@ -1600,21 +1604,23 @@ impl ControlOps for RuntimeOps {
         batch: &str,
         name: &str,
         size: u64,
-        bytes: &[u8],
+        path: &Path,
     ) -> OpResult<Value> {
         if !zipstore::batch_ok(batch) {
             return Err(OpError::Failed("批次号格式不正确".to_string()));
         }
         if size == 0 || size > direct::MAX_FILE_BYTES {
-            return Err(OpError::Failed(
-                "文件大小必须在 1 ~ 100 MB 之间".to_string(),
-            ));
+            return Err(OpError::Failed(format!(
+                "文件大小必须在 1 字节 ~ {} 之间",
+                syncx_core::fmt_bytes(direct::MAX_FILE_BYTES)
+            )));
         }
-        if bytes.len() as u64 != size {
+        let actual = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if actual != size {
             return Err(OpError::Failed("上传内容与声明大小不一致".to_string()));
         }
         let root = zipstore::staging_root(&self.config_dir);
-        let count = zipstore::stage_entry(&root, batch, name, size, bytes)
+        let count = zipstore::stage_file(&root, batch, name, size, path)
             .map_err(|e| OpError::Failed(format!("暂存待发文件失败:{e}")))?;
         Ok(json!({ "staged": true, "count": count, "name": name, "size": size }))
     }
@@ -1681,6 +1687,7 @@ impl ControlOps for RuntimeOps {
                 built.size,
                 &built.sha256,
                 Some(batch),
+                false,
                 link,
             ) {
                 Ok((id, queued)) => {
@@ -2916,12 +2923,19 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let ops = build_ops(&root);
 
+        // 上传路径先落 `.tmp/out-<hex>`,这里照同样形状造两份再交给装配层暂存。
+        let tmp = root.join("inbox/.tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let first = tmp.join("out-a");
+        let second = tmp.join("out-b");
+        std::fs::write(&first, b"abc").unwrap();
+        std::fs::write(&second, b"de").unwrap();
         assert_eq!(
-            ops.direct_stage_zip("zb-1", "a.txt", 3, b"abc").unwrap()["count"],
+            ops.direct_stage_zip("zb-1", "a.txt", 3, &first).unwrap()["count"],
             1
         );
         assert_eq!(
-            ops.direct_stage_zip("zb-1", "b.txt", 2, b"de").unwrap()["count"],
+            ops.direct_stage_zip("zb-1", "b.txt", 2, &second).unwrap()["count"],
             2
         );
 

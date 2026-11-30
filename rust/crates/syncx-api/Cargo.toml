@@ -30,6 +30,11 @@ rand = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 form_urlencoded = "1"
 percent-encoding = "2"
+# 直发上传/下载都是 10GB 级:请求体按流收、响应体按流回。
+# 只用到 `Stream`/`StreamExt`(读一块就交给 hyper),不引 tokio-util 的 ReaderStream。
+futures-util = "0.3"
+# statvfs 查磁盘可用空间(磁盘守卫):与直发服务同一套 `freeBytesAt` 语义。
+libc = "0.2"
 # 局域网地址枚举(顶栏本机 chip / 配对码)。mdns-sd 已经间接依赖它,不引入新树。
 if-addrs = "0.13"
 # 前端文件浏览测试器与配置页的正则校验(Node 侧用字面量正则,这里预先编译一次)。

@@ -65,8 +65,11 @@ fn item_to_json(item : DirectItem) -> Json {
       map.set("size", Json::number(f.size.to_double()))
       map.set("sha256", Json::string(f.sha256))
       map.set("path", Json::string(f.path))
-      // external 只在 true 时出现(Node 的条件展开同口径);MoonBit 恒 false,
-      // 不写这个键。
+      // external 只在 true 时出现(Node 的条件展开同口径)。必须如实写:
+      // 另存到用户目录的回执若被写成普通条目,下次删除就会删用户的真实文件。
+      if f.external {
+        map.set("external", Json::boolean(true))
+      }
     }
   }
   Json::object(map)
@@ -334,6 +337,9 @@ async fn DirectService::load_queue(self : DirectService) -> Unit {
       source_path,
       fd: None,
       sha256,
+      // 队列里正常不会有 external(按本机路径发送被要求对方在线,永不入队);
+      // 真读到这个键就照实认 —— 宁可少登记一次引用,也不能误删用户的文件。
+      external: get_bool(obj, "external") == Some(true),
       total_chunks: match kind {
         "file" => Some((size + DIRECT_CHUNK_BYTES - 1L) / DIRECT_CHUNK_BYTES)
         _ => None
@@ -345,8 +351,11 @@ async fn DirectService::load_queue(self : DirectService) -> Unit {
     }
     match out.source_path {
       Some(path) => {
-        let left = self.source_refs.get(path).unwrap_or(0) + 1
-        self.source_refs.set(path, left)
+        // 与 new_outgoing 同口径:external 不登记引用计数。
+        if !out.external {
+          let left = self.source_refs.get(path).unwrap_or(0) + 1
+          self.source_refs.set(path, left)
+        }
       }
       None => ()
     }
@@ -370,6 +379,10 @@ fn resume_out_to_json(o : Outgoing, paused_at : Int64) -> Json {
   match o.batch_id {
     Some(batch_id) => map.set("batchId", Json::string(batch_id))
     None => ()
+  }
+  // 用户本机文件:重启后续传照旧读它,过期清理时不得删。
+  if o.external {
+    map.set("external", Json::boolean(true))
   }
   Json::object(map)
 }
@@ -511,11 +524,15 @@ async fn DirectService::load_resume(self : DirectService) -> Unit {
           None => continue
         }
         let fresh = now - paused_at <= DIRECT_RESUME_TTL_MS
+        // 用户本机文件:只在台账里借用,过期/失效清理一律不碰它。
+        let external = get_bool(fields, "external") == Some(true)
         let usable = fresh &&
           bytes_done < size &&
           (@fs.exists(source_path) catch { _ => false })
         if !usable {
-          dead_sources.push(source_path)
+          if !external {
+            dead_sources.push(source_path)
+          }
           continue
         }
         let acked = bytes_done / DIRECT_CHUNK_BYTES
@@ -540,6 +557,7 @@ async fn DirectService::load_resume(self : DirectService) -> Unit {
           source_path: Some(source_path),
           fd: None,
           sha256: Some(sha256),
+          external,
           total_chunks: Some((size + DIRECT_CHUNK_BYTES - 1L) / DIRECT_CHUNK_BYTES),
           acked,
           next_seq: acked,
@@ -547,8 +565,11 @@ async fn DirectService::load_resume(self : DirectService) -> Unit {
           last_progress_at: now,
         }
         self.outgoing.set(out.id, out)
-        let left = self.source_refs.get(source_path).unwrap_or(0) + 1
-        self.source_refs.set(source_path, left)
+        // external 路径不登记引用计数:它不属于 daemon 的暂存区。
+        if !external {
+          let left = self.source_refs.get(source_path).unwrap_or(0) + 1
+          self.source_refs.set(source_path, left)
+        }
       }
     _ => ()
   }
@@ -642,5 +663,12 @@ async fn DirectService::load_resume(self : DirectService) -> Unit {
     _ => ()
   }
   // 丢弃过的条目不要留在文件里,否则下次启动又把它们捞出来判一遍。
+  @log.info(
+    "直发续传台账恢复 outgoing={Outgoing} incoming={Incoming}",
+    [
+      Json::number(self.outgoing.length().to_double()),
+      Json::number(self.incoming.length().to_double()),
+    ],
+  )
   self.save_resume()
 }

@@ -158,13 +158,17 @@ pub fn sweep_staging(root: &Path) {
     }
 }
 
-/// 把一个上传文件放进批次暂存目录,返回这一批当前累计的文件数。
-pub fn stage_entry(
+/// 把一个**已落盘**的暂存文件放进批次目录,返回这一批当前累计的文件数。
+///
+/// 上传已改成边收边写到 `.tmp/out-<hex>`(单文件上限 10GB,不能再整份进内存),
+/// 到这一步文件已经躺在同一个 `.tmp` 下,所以优先 `rename` —— 挪个位置不该再抄一遍
+/// 10GB。跨设备或句柄占用时 `rename` 会失败,那时才退回复制。
+pub fn stage_file(
     root: &Path,
     batch: &str,
     name: &str,
     size: u64,
-    bytes: &[u8],
+    source: &Path,
 ) -> io::Result<usize> {
     let _guard = STAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     fs::create_dir_all(root)?;
@@ -180,7 +184,15 @@ pub fn stage_entry(
         .map(|max| max + 1)
         .unwrap_or(0);
     let slot = format!("{next:03}.dat");
-    fs::write(dir.join(&slot), bytes)?;
+    let dest = dir.join(&slot);
+    if fs::rename(source, &dest).is_err() {
+        if let Err(error) = fs::copy(source, &dest) {
+            // 半份副本不能留在槽位里,否则清单与内容对不上。
+            let _ = fs::remove_file(&dest);
+            return Err(error);
+        }
+        let _ = fs::remove_file(source);
+    }
     entries.push(ManifestEntry {
         name: name.to_string(),
         file: slot,
@@ -522,13 +534,21 @@ mod tests {
     fn staging_collects_files_in_order() {
         let dir = temp_dir("stage");
         let root = staging_root(&dir);
-        assert_eq!(stage_entry(&root, "batch-1", "one.txt", 3, b"abc").unwrap(), 1);
-        assert_eq!(stage_entry(&root, "batch-1", "two.txt", 2, b"de").unwrap(), 2);
+        fs::create_dir_all(&root).unwrap();
+        // 上传先落到 `.tmp` 里的乱名文件,再 rename 进批次槽位。
+        let first = root.join("out-1");
+        let second = root.join("out-2");
+        fs::write(&first, b"abc").unwrap();
+        fs::write(&second, b"de").unwrap();
+        assert_eq!(stage_file(&root, "batch-1", "one.txt", 3, &first).unwrap(), 1);
+        assert_eq!(stage_file(&root, "batch-1", "two.txt", 2, &second).unwrap(), 2);
+        assert!(!first.exists(), "挪进批次目录后不该留下源文件");
         let entries = staged_entries(&dir, "batch-1");
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].name, "one.txt");
         assert_eq!(entries[0].file, "000.dat");
         assert_eq!(entries[1].file, "001.dat");
+        assert_eq!(fs::read(batch_dir(&root, "batch-1").join("000.dat")).unwrap(), b"abc");
         assert!(staged_entries(&dir, "no-such-batch").is_empty());
         drop_batch(&dir, "batch-1");
         assert!(!batch_dir(&root, "batch-1").exists());

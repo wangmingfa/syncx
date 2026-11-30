@@ -28,6 +28,9 @@ pub const EVENTS_PATH : String = "/api/events"
 
 ///|
 /// 推送泵周期:事件排水 + 状态差异重算的节拍(Node 的 flush 合并窗口 250ms 同款)。
+/// 直发进度不需要额外的通知通道:传输中的 bytesDone 就写在状态快照里,这一拍
+/// 会把它整帧带出去(≈4fps),前端逐帧采样即可画出进度与速率;所以 direct 包
+/// 里没有「每传一片 notify 一次」的接线(见 direct/api.mbt 的 snapshot_json)。
 const HUB_TICK_MS : Int32 = 250
 
 ///|
@@ -338,18 +341,32 @@ async fn write_mocket_response(
 }
 
 ///|
+/// 是不是「上传一个待发文件」的请求目标(`/api/direct/file`,可带查询串)。
+/// 这条路径必须绕开 mocket 的整读缓冲:请求体是文件原始字节,上限 10GB
+/// (见 direct.mbt 的 stream_direct_upload)。
+fn is_direct_file_target(target : String) -> Bool {
+  target == "/api/direct/file" || target.has_prefix("/api/direct/file?")
+}
+
+///|
 /// 非升级请求转交 mocket 分发(路由/中间件/静态资源行为与 `App::listen` 一致)。
 async fn forward_http(
+  options : ApiOptions,
   app : @mocket.App,
   request : @http.Request,
   body_reader : &@io.Reader,
   conn : @http.ServerConnection,
 ) -> Unit {
+  let http_method = http_method_name(request.meth)
+  // 直发大文件必须在 read_all 之前分流:整读 10GB 的请求体不只是慢,是直接 OOM。
+  if http_method == "POST" && is_direct_file_target(request.path) {
+    stream_direct_upload(options, request, body_reader, conn)
+    return
+  }
   let headers : Map[@http.CaseInsensitiveString, StringView] = Map([])
   for key, value in request.headers {
     headers.set(key, value)
   }
-  let http_method = http_method_name(request.meth)
   let body = if request_has_body(http_method, request.headers) {
     body_reader.read_all().binary()
   } else {
@@ -470,7 +487,7 @@ pub async fn serve(options : ApiOptions, address : String) -> Unit {
           }
         }
       } else {
-        forward_http(app, request, body_reader, conn)
+        forward_http(options, app, request, body_reader, conn)
       }
     })
   }

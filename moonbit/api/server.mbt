@@ -695,6 +695,97 @@ pub fn handle_logout(
 }
 
 ///|
+/// GET /api/elevate:当前是否已提权(前端进敏感页面前先问一次)。
+pub async fn handle_elevate_get(
+  options : ApiOptions,
+  event : @mocket.MocketEvent,
+) -> &Responder {
+  let raw = match event.req.get_cookie(ELEVATE_COOKIE) {
+    Some(cookie) => cookie.value
+    None => ""
+  }
+  let map : Map[String, Json] = Map([])
+  map.set(
+    "ok",
+    Json::boolean(elevate_ok(raw, options.control_token, options.auth_file)),
+  )
+  @mocket.HttpResponse(@mocket.OK).json(Json::object(map))
+}
+
+///|
+/// 验证通过:下发 10 分钟提权 cookie(滑动续期只发生在敏感动作成功后)。
+async fn elevate_grant(options : ApiOptions) -> &Responder {
+  let value = elevation_cookie_value(options.control_token, options.auth_file)
+  let response = @mocket.HttpResponse(@mocket.OK).json(ok_true())
+  response.headers.set(
+    "Set-Cookie",
+    cookie_header(ELEVATE_COOKIE, value, ELEVATE_TTL_MS / 1000L),
+  )
+  response
+}
+
+///|
+/// POST /api/elevate:提交验证(账号密码 或 控制令牌),成功后下发短时效
+/// 提权 cookie。两种方式与登录页同款;文案逐字对齐 Node `routes/elevation.ts`。
+///
+/// 与 Node 的一处**已知缺口**:Node 把提权失败计入登录失败锁定(同来源 IP
+/// 5 次失败锁 60s,回 429「尝试过于频繁,请 Ns 后重试」)。MoonBit 的控制面
+/// 拿不到客户端 IP(mocket 事件里没有 peer 地址),登录本身也还没有限速
+/// (见 handle_login 的 TODO(daemon)),这里因此不做 429 —— 与其摆一道用来源
+/// 信息撑起来的假闸门,不如把缺口写在明处。补齐时与 /api/login 共用一份计数。
+pub async fn handle_elevate_post(
+  options : ApiOptions,
+  event : @mocket.MocketEvent,
+) -> &Responder {
+  let body = match parse_json_body(event) {
+    Some(body) => body
+    None => return json_error(event, @mocket.BadRequest, "invalid json")
+  }
+  let obj = match body {
+    Object(obj) => obj
+    _ => return json_error(event, @mocket.BadRequest, "invalid json")
+  }
+  let token = match obj.get("token") {
+    Some(String(raw)) => raw.trim().to_owned()
+    _ => ""
+  }
+  let username = match obj.get("username") {
+    Some(String(raw)) => raw.trim().to_owned()
+    _ => ""
+  }
+  let password = match obj.get("password") {
+    Some(String(raw)) => raw.to_owned()
+    _ => ""
+  }
+  // 控制令牌通道(也是忘记密码时的恢复通道)
+  if token != "" {
+    if options.control_token != "" &&
+      safe_equal(token, options.control_token) {
+      return elevate_grant(options)
+    }
+    return json_error(event, @mocket.Unauthorized, "控制令牌无效")
+  }
+  // 账号密码通道
+  if username == "" || password == "" {
+    return json_error(event, @mocket.BadRequest, "请提供账号密码或控制令牌")
+  }
+  let file = match options.auth_file {
+    Some(file) => file
+    None => return json_error(event, @mocket.NotFound, "未启用账号密码验证")
+  }
+  match load_account(file) {
+    Some(record) =>
+      if verify_password(record, username, password) {
+        elevate_grant(options)
+      } else {
+        json_error(event, @mocket.Unauthorized, "用户名或密码错误")
+      }
+    None =>
+      json_error(event, @mocket.NotFound, "未设置登录账号,请使用控制令牌验证")
+  }
+}
+
+///|
 /// POST /login(公开):令牌登录(恢复通道)。成功 302 回 `/` 并下发签名会话;
 /// 失败回页面壳(不区分「token 错」与「页面不存在」,避免爆破侧信道)。
 pub async fn handle_token_login(
@@ -729,8 +820,9 @@ pub async fn handle_token_login(
 /// 组装路由。分发顺序即安全边界(对齐 Rust routes/mod.rs 的门次序):
 /// 免认证探活/登录/页面壳在前,`/api` 子树统一过认证门。
 pub fn build_app(options : ApiOptions) -> @mocket.App {
-  // max_body_size 默认 1MB:直发文件(≤100MB,ADR-0028)与自更新上传都过
-  // 这条 app,整读进内存 —— 上限一并放到 128MiB。
+  // max_body_size 默认 1MB:自更新上传等其余请求仍整读进内存,上限放到
+  // 128MiB。直发大文件(≤10GB)不走这条缓冲 —— ws.mbt 在 read_all 之前把
+  // POST /api/direct/file 分流给 stream_direct_upload(见 api/direct.mbt)。
   let app = @mocket.App(max_body_size=134217728)
   app.use_middleware(auth_middleware(options), base_path="/api")
   // 免认证面
@@ -738,6 +830,11 @@ pub fn build_app(options : ApiOptions) -> @mocket.App {
   app.get("/api/auth", event => handle_auth_info(options, event))
   app.post("/api/login", event => handle_login(options, event))
   app.post("/api/logout", event => handle_logout(options, event))
+  // 敏感操作提权(终端 / 文件管理器 / 按本机路径发送):GET 查状态,POST 提交
+  // 账号密码或控制令牌。会话 cookie 只管「能看状态」,提权另有一颗短效票。
+  // 注意:这两条仍要过 `/api` 的登录门(与 Node 一致 —— 先登录,再提权)。
+  app.get("/api/elevate", event => handle_elevate_get(options, event))
+  app.post("/api/elevate", event => handle_elevate_post(options, event))
   app.post("/login", event => handle_token_login(options, event))
   // 已认证面(过认证门)
   app.get("/api/status", _event => status_json(options))
@@ -858,6 +955,11 @@ pub fn build_app(options : ApiOptions) -> @mocket.App {
     dispatch_direct_routes(options, event)
   })
   app.post("/api/direct/text", event => dispatch_direct_routes(options, event))
+  // 按 daemon 本机路径直投(需提权):body {path, deviceId(s), batch?}。
+  // 走 mocket(JSON 体很小);上传体才有 10GB 的流式分支,见 ws.mbt 的分流。
+  app.post("/api/direct/send-path", event => {
+    dispatch_direct_routes(options, event)
+  })
   app.post("/api/direct/file", event => dispatch_direct_routes(options, event))
   app.post("/api/direct/zip", event => dispatch_direct_routes(options, event))
   // 静态资源 / 占位页(最后兜底)

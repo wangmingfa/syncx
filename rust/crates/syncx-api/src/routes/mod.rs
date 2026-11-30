@@ -40,13 +40,24 @@ use util::{Ctx, MAX_BINARY_BODY, MAX_TEXT_BODY};
 pub async fn dispatch(State(state): State<Arc<AppState>>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let raw_path = parts.uri.path().to_string();
-    // 体上限按端点区分:上传安装包 64MB、直发文件 100MB,其余 1MB(Node 同款)。
-    // 直发文件走一次性收进内存(Rust 侧没有 Node 的流式暂存),所以上限必须显式
-    // 覆盖 100MB 的单文件额度,否则界面选一个大文件会是 413 而不是明确的业务错误。
+
+    // 直发文件上传(单文件上限 10GB)不能先收进内存:交给直发域边收边写暂存。
+    // 它自己补了认证门与「后端不支持」的 503,所以这里直接返回,不再走 `route()`。
+    if raw_path == "/api/direct/file" && parts.method == axum::http::Method::POST {
+        let ctx = Ctx {
+            method: parts.method,
+            path: decode_path(parts.uri.path()),
+            query: parts.uri.query().unwrap_or("").to_string(),
+            headers: parts.headers,
+            body: Vec::new(),
+            remote: remote_of(&parts.extensions),
+        };
+        return direct::upload(&state, &ctx, body).await;
+    }
+
+    // 体上限按端点区分:上传安装包 64MB,其余 1MB(Node 同款)。
     let limit = if raw_path.starts_with("/api/self-update/upload") {
         MAX_BINARY_BODY
-    } else if raw_path.starts_with("/api/direct/file") {
-        100 * 1024 * 1024 + 1024 * 1024
     } else {
         MAX_TEXT_BODY
     };
@@ -63,14 +74,18 @@ pub async fn dispatch(State(state): State<Arc<AppState>>, request: Request) -> R
         query: parts.uri.query().unwrap_or("").to_string(),
         headers: parts.headers,
         body,
-        remote: parts
-            .extensions
-            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-            .map(|info| info.0.ip().to_string())
-            .unwrap_or_else(|| "unknown".to_string()),
+        remote: remote_of(&parts.extensions),
     };
 
     route(&state, ctx)
+}
+
+/// `ConnectInfo` → 来源地址字符串(登录/分享限流按它计数)。
+fn remote_of(extensions: &axum::http::Extensions) -> String {
+    extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0.ip().to_string())
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 /// 与 Node `pathname()` 同口径:解百分号编码,畸形编码回退原文。

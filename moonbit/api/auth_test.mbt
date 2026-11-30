@@ -228,3 +228,25 @@ async test "登出清 cookie(Max-Age=0)" {
     _ => fail("logout 应回 {\"ok\":true}")
   }
 }
+
+///|
+/// 提权票据(按本机路径发送等敏感动作的门票):签发/校验同钥往返,
+/// 换令牌或拿会话票据来顶包一律拒绝,过期即失效。
+async test "提权票据:往返有效、跨上下文拒绝、过期拒绝" {
+  let value = @api.elevation_cookie_value("tok", None)
+  assert_true(@api.elevate_ok(value, "tok", None))
+  assert_false(@api.elevate_ok(value, "other", None))
+  // 会话票据不能当提权票据用(两类票据的签名密钥有计划地分开)
+  let session = @api.session_cookie_value(
+    { via: "password", sub: "u", exp: @api.now_ms() + 60_000L },
+    "tok",
+    None,
+  )
+  assert_false(@api.elevate_ok(session, "tok", None))
+  let secret = @api.elevate_secret(@api.session_base("tok", None))
+  let expired = @api.sign_session(
+    { via: "elevate", sub: "su", exp: @api.now_ms() - 1L },
+    secret,
+  )
+  assert_false(@api.elevate_ok(expired, "tok", None))
+}

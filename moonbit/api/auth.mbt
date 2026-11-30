@@ -397,3 +397,49 @@ pub fn cookie_header(
 pub fn clear_cookie_header(name : String) -> String {
   "\{name}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
 }
+
+// ---- 敏感操作提权(终端 / 文件管理器 / 按本机路径发送)---------------------
+
+///|
+/// 提权 cookie 名,与 Node `ELEVATE_COOKIE`(helpers.ts)逐字一致。
+pub const ELEVATE_COOKIE : String = "syncx_su"
+
+///|
+/// 提权有效期 10 分钟(毫秒)。滑动续期:只在真正执行敏感动作时重发 cookie,
+/// 离开键盘 10 分钟回来就得重新验一次。
+pub const ELEVATE_TTL_MS : Int64 = 10L * 60L * 1000L
+
+///|
+/// 提权签名密钥的基:会话基再拼一段上下文 —— 提权票据与会话票据互不复用
+/// (cookie 里的值换到另一边就验不过)。与 Node `elevateSecret` 同式。
+pub fn elevate_secret(base : String) -> String {
+  session_secret("\{base}|elevate")
+}
+
+///|
+/// 校验提权 cookie:签名有效且未过期才算通过(与 Node `elevateOk` 同口径:
+/// 只验签,不额外查载荷字段 —— 载荷由本端签发,密钥已把两类票据分开)。
+pub async fn elevate_ok(
+  raw : String,
+  control_token : String,
+  auth_file : String?,
+) -> Bool {
+  if raw == "" {
+    return false
+  }
+  let secret = elevate_secret(session_base(control_token, auth_file))
+  verify_session(raw, secret) is Some(_)
+}
+
+///|
+/// 签发提权 cookie 值(payload 键序仍走 `session_payload_json`,与 Node 逐字节兼容)。
+pub async fn elevation_cookie_value(
+  control_token : String,
+  auth_file : String?,
+) -> String {
+  let base = session_base(control_token, auth_file)
+  sign_session(
+    { via: "elevate", sub: "su", exp: now_ms() + ELEVATE_TTL_MS },
+    elevate_secret(base),
+  )
+}

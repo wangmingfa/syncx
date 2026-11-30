@@ -7,6 +7,10 @@
 /// 当前状态快照(收件箱元数据 + 待确认 + 在途),键名 camelCase 对齐前端
 /// `DirectData`;正文不进状态,按需另取 /api/direct/inbox/:id/content。
 /// zip 恒 false:打包投送 MoonBit 尚未实现,按后端声明而不是按 runtime 猜。
+/// maxFileBytes / sendByPath 是能力申报:前端据此决定「按本机路径发送」入口
+/// 与大小提示,不靠版本号猜后端是谁。
+/// 进度不做回调:api/ws.mbt 的状态中枢 250ms 一拍、按差异整帧推状态,传输中
+/// 的 bytesDone 自然被这一拍带上(≈4fps),不需要在传输层再挂通知。
 pub fn DirectService::snapshot_json(self : DirectService) -> Json {
   let inbox : Array[Json] = []
   let mut shown = 0
@@ -107,13 +111,19 @@ pub fn DirectService::snapshot_json(self : DirectService) -> Json {
   map.set("pending", Json::array(pending))
   map.set("transfers", Json::array(transfers))
   map.set("zip", Json::boolean(false))
+  map.set("maxFileBytes", Json::number(DIRECT_MAX_FILE_BYTES.to_double()))
+  map.set("sendByPath", Json::boolean(true))
   Json::object(map)
 }
 
 ///|
-/// 取一条收件箱内容;文件返回原始字节,文本返回 UTF-8 字节。
-/// 条目不存在或文件已被手工清掉时返回 None(与 Node content 同口径)。
-pub async fn DirectService::content(self : DirectService, id : String) -> (DirectItem, Bytes)? {
+/// 取一条收件箱内容的**落盘位置**,不读正文:文件上限 10GB,整份读进内存
+/// 就是把 daemon 撑爆。路由按返回的路径与大小流式下发(文本也是普通文件)。
+/// 条目不存在 / 文件已被手工清掉 / 路径不是普通文件时返回 None(Node 同口径)。
+pub async fn DirectService::content(
+  self : DirectService,
+  id : String,
+) -> (DirectItem, String, Int64)? {
   let mut found : DirectItem? = None
   for item in self.items {
     if item.id() == id {
@@ -129,8 +139,13 @@ pub async fn DirectService::content(self : DirectService, id : String) -> (Direc
     TextItem(t) => t.path
     FileItem(f) => f.path
   }
-  let data = @fs.read_file(path) catch { _ => return None }
-  Some((item, data.binary()))
+  // 大小以盘上实测为准:索引里的 size 只是记账,文件可能被外部改过。
+  let size = @fs.file_size(path) catch { _ => return None }
+  let on_disk = @fs.kind(path) catch { _ => return None }
+  if on_disk != @fs.FileKind::Regular {
+    return None
+  }
+  Some((item, path, size))
 }
 
 ///|
@@ -214,6 +229,7 @@ pub async fn DirectService::send_text(
     source_path: None,
     fd: None,
     sha256: None,
+    external: false,
     total_chunks: None,
     acked: 0L,
     next_seq: 0L,
@@ -245,6 +261,8 @@ pub async fn DirectService::send_text(
 /// 发起文件直发;sourcePath 是已落在**非共享暂存区**的完整文件(路由层
 /// 负责把上传体落到那里并算好指纹)。目标离线时进队列。batchId 把同一次
 /// 多文件投送的几条提议串起来(缺省 = 各算各的)。
+/// external = 源文件属于用户(按本机路径发送):daemon 只读不删,也不允许
+/// 离线排队 —— 排队要等最长 24 小时,期间用户可能把那个路径删了/换了。
 pub async fn DirectService::send_file(
   self : DirectService,
   device_id : String,
@@ -254,12 +272,23 @@ pub async fn DirectService::send_file(
   sha256 : String,
   tx : DirectTransport?,
   batch_id~ : String? = None,
+  external~ : Bool = false,
 ) -> Result[DirectSendAck, String] {
   if size <= 0L || size > DIRECT_MAX_FILE_BYTES {
-    return Err("文件大小必须在 1 ~ \{DIRECT_MAX_FILE_BYTES} 字节之间")
+    return Err("文件大小必须在 1 字节 ~ \{fmt_bytes(DIRECT_MAX_FILE_BYTES)} 之间")
   }
   if !is_sha256_hex(sha256) {
     return Err("文件指纹格式不正确")
+  }
+  // 用户本机的文件不归 daemon 管:离线排队要在 24 小时后才读它,期间路径可能
+  // 被删除、被改写、甚至换了一块盘 —— 与其排到超时,不如当场要求对方在线。
+  if external && tx is None {
+    return Err("按本机路径发送需要对方在线")
+  }
+  // 排队会把整份副本留在暂存区最长 24 小时:大文件只在对方在线时发,
+  // 直接报明白原因,别让用户看到含混的「队列已满」。
+  if tx is None && size > DIRECT_QUEUE_MAX_BYTES {
+    return Err("超过 \{fmt_bytes(DIRECT_QUEUE_MAX_BYTES)} 的文件需要对方在线才能发送")
   }
   match tx {
     None =>
@@ -304,6 +333,7 @@ pub async fn DirectService::send_file(
     source_path: Some(source_path),
     fd: None,
     sha256: Some(sha256),
+    external,
     total_chunks: Some((size + DIRECT_CHUNK_BYTES - 1L) / DIRECT_CHUNK_BYTES),
     acked: 0L,
     next_seq: 0L,
@@ -312,8 +342,32 @@ pub async fn DirectService::send_file(
   }
   self.new_outgoing(out)
   match tx {
-    None => return Ok({ id, queued: true })
+    None => {
+      @log.info(
+        "直发发送排队 id={Id} to={To} name={Name} size={Size} batch={Batch}",
+        [
+          Json::string(id),
+          Json::string(device_id),
+          Json::string(safe_file_name(file_name)),
+          Json::number(size.to_double()),
+          Json::string(normalized_batch.unwrap_or("")),
+        ],
+      )
+      return Ok({ id, queued: true })
+    }
     Some(tx) => {
+      @log.info(
+        "直发开始发送 id={Id} to={To} name={Name} size={Size} batch={Batch} source={Source} external={External}",
+        [
+          Json::string(id),
+          Json::string(device_id),
+          Json::string(safe_file_name(file_name)),
+          Json::number(size.to_double()),
+          Json::string(normalized_batch.unwrap_or("")),
+          Json::string(source_path),
+          Json::boolean(external),
+        ],
+      )
       let _ = (tx.control)(offer_message(out)) catch { _ => false }
     }
   }
@@ -325,12 +379,15 @@ pub async fn DirectService::send_file(
 /// + 排队项落盘。
 async fn DirectService::new_outgoing(self : DirectService, out : Outgoing) -> Unit {
   self.outgoing.set(out.id, out)
-  match out.source_path {
-    Some(path) => {
-      let left = self.source_refs.get(path).unwrap_or(0) + 1
-      self.source_refs.set(path, left)
+  // external 的路径归用户所有:不登记引用计数,否则最后一笔释放会把它当暂存删掉。
+  if !out.external {
+    match out.source_path {
+      Some(path) => {
+        let left = self.source_refs.get(path).unwrap_or(0) + 1
+        self.source_refs.set(path, left)
+      }
+      None => ()
     }
-    None => ()
   }
   // 只保留最近若干条,免得状态快照无限增长。排队项不能被顺手挤掉 ——
   // 那是用户明确交代要等设备上线的东西,只有它自己的超时/取消才算数。
@@ -411,6 +468,14 @@ pub async fn DirectService::handle_control(
             if self.resume_incoming(paused, size, sha256, from, tx) {
               return
             }
+            @log.debug(
+              "直发续传接不上 id={Id} from={From} 已落盘={Bytes} 按新提议重来",
+              [
+                Json::string(id),
+                Json::string(from),
+                Json::number(paused.bytes_done.to_double()),
+              ],
+            )
             self.cleanup_incoming(paused)
           } else {
             return
@@ -421,12 +486,25 @@ pub async fn DirectService::handle_control(
       if size <= 0L || size > DIRECT_MAX_FILE_BYTES || !is_sha256_hex(sha256) {
         return
       }
-      // 收件箱配额:只统计已落盘条目,在途的各自有暂存上限兜着
+      // 收件箱配额:只统计本机留存的条目,在途的各自有暂存上限兜着。
+      // external(另存到用户目录)的字节不在收件箱里,只算回执,不计。
       let mut used : Int64 = 0L
       for item in self.items {
-        used += item.size()
+        match item {
+          TextItem(t) => used += t.size
+          FileItem(f) => if !f.external { used += f.size }
+        }
       }
       if used + size > DIRECT_INBOX_QUOTA_BYTES {
+        @log.warn(
+          "直发拒收提议 id={Id} from={From} 原因=收件箱空间不足 used={Used} size={Size}",
+          [
+            Json::string(id),
+            Json::string(from),
+            Json::number(used.to_double()),
+            Json::number(size.to_double()),
+          ],
+        )
         let _ = (tx.control)(
           @net.ControlMessage::DirectResult(
             id~,
@@ -440,6 +518,39 @@ pub async fn DirectService::handle_control(
           ),
         ) catch { _ => false }
         return
+      }
+      // 单文件已到 10GB 级别:确认收下之前先量盘,别等用户点了「接收」才报 ENOSPC。
+      // 查不到余量(平台不支持)时放行 —— 守卫不能比没有守卫更糟。
+      match free_bytes_at(self.tmp_dir_path) {
+        Some(free) =>
+          if free < size + DISK_GUARD_MIN_FREE_BYTES {
+            let need = size + DISK_GUARD_MIN_FREE_BYTES
+            @log.warn(
+              "直发拒收提议 id={Id} from={From} 原因=磁盘不足 free={Free} need={Need}",
+              [
+                Json::string(id),
+                Json::string(from),
+                Json::number(free.to_double()),
+                Json::number(need.to_double()),
+              ],
+            )
+            let _ = (tx.control)(
+              @net.ControlMessage::DirectResult(
+                id~,
+                from_device_id="",
+                ok=false,
+                error=Some(
+                  "本机磁盘可用空间不足(需约 \{fmt_bytes(need)} 空闲)",
+                ),
+                version=None,
+                hostname=None,
+                platform=None,
+                runtime=None,
+              ),
+            ) catch { _ => false }
+            return
+          }
+        None => ()
       }
       let normalized_batch = match batch_id {
         Some(b) => if is_safe_id(b) { Some(b) } else { None }
@@ -467,6 +578,16 @@ pub async fn DirectService::handle_control(
         last_progress_at: now_ms(),
       }
       self.incoming.set(id, inc)
+      @log.info(
+        "直发收到提议 id={Id} from={From} name={Name} size={Size} batch={Batch}",
+        [
+          Json::string(id),
+          Json::string(from),
+          Json::string(inc.name),
+          Json::number(size.to_double()),
+          Json::string(normalized_batch.unwrap_or("")),
+        ],
+      )
     }
     DirectReply(id~, accept~, reason~, offset~, ..) => {
       let out = match self.outgoing.get(id) {
@@ -668,6 +789,15 @@ async fn DirectService::reply_one(
     return false
   }
   if !accept {
+    @log.info(
+      "直发拒绝接收 id={Id} from={From} name={Name} reason={Reason}",
+      [
+        Json::string(inc.id),
+        Json::string(inc.from),
+        Json::string(inc.name),
+        Json::string(reason.unwrap_or("对方拒绝了接收")),
+      ],
+    )
     let _ = (tx.control)(
       @net.ControlMessage::DirectReply(
         id=inc.id,
@@ -684,10 +814,52 @@ async fn DirectService::reply_one(
     self.cleanup_incoming(inc)
     return true
   }
+  // 确认时刻再量一次盘:提议可能已躺了几分钟,期间别的东西可能把盘写满。
+  // 与提议时同一条文案;用户点的是「接收」,得按 direct-result 给回执。
+  match free_bytes_at(self.tmp_dir_path) {
+    Some(free) =>
+      if free < inc.size + DISK_GUARD_MIN_FREE_BYTES {
+        let need = inc.size + DISK_GUARD_MIN_FREE_BYTES
+        @log.warn(
+          "直发确认接收被拒 id={Id} name={Name} 原因=磁盘不足 free={Free} need={Need}",
+          [
+            Json::string(inc.id),
+            Json::string(inc.name),
+            Json::number(free.to_double()),
+            Json::number(need.to_double()),
+          ],
+        )
+        let _ = (tx.control)(
+          @net.ControlMessage::DirectResult(
+            id=inc.id,
+            from_device_id="",
+            ok=false,
+            error=Some(
+              "本机磁盘可用空间不足(需约 \{fmt_bytes(need)} 空闲)",
+            ),
+            version=None,
+            hostname=None,
+            platform=None,
+            runtime=None,
+          ),
+        ) catch { _ => false }
+        self.cleanup_incoming(inc)
+        return true
+      }
+    None => ()
+  }
   inc.state = "transferring"
   inc.last_progress_at = now_ms()
   let file = @fs.open(inc.tmp_path, mode=WriteOnly, create_mode=CreateOrTruncate) catch {
     e => {
+      @log.warn(
+        "直发创建临时文件失败 id={Id} name={Name} tmp={Tmp} error=\{e}",
+        [
+          Json::string(inc.id),
+          Json::string(inc.name),
+          Json::string(inc.tmp_path),
+        ],
+      )
       let _ = (tx.control)(
         @net.ControlMessage::DirectResult(
           id=inc.id,
@@ -707,6 +879,15 @@ async fn DirectService::reply_one(
   inc.fd = Some(file)
   inc.hash = Some(@core.Sha256::new())
   self.save_resume()
+  @log.info(
+    "直发确认接收 id={Id} from={From} name={Name} size={Size} mode=收件箱",
+    [
+      Json::string(inc.id),
+      Json::string(inc.from),
+      Json::string(inc.name),
+      Json::number(inc.size.to_double()),
+    ],
+  )
   let _ = (tx.control)(
     @net.ControlMessage::DirectReply(
       id=inc.id,
@@ -1034,12 +1215,30 @@ async fn DirectService::timer_tick(self : DirectService) -> Unit {
     if inc.state == "paused" {
       let anchor = inc.paused_at.unwrap_or(now)
       if now - anchor > DIRECT_RESUME_TTL_MS {
+        @log.info(
+          "直发接收半截过期清理 id={Id} name={Name} bytesDone={Bytes} TTL={Ttl}",
+          [
+            Json::string(inc.id),
+            Json::string(inc.name),
+            Json::number(inc.bytes_done.to_double()),
+            Json::number(DIRECT_RESUME_TTL_MS.to_double()),
+          ],
+        )
         self.cleanup_incoming(inc)
         continue
       }
     }
     if inc.state == "transferring" && now - inc.last_progress_at > DIRECT_STALL_TIMEOUT_MS {
       // 会话还挂着却没进展(对端假死):丢弃半截,等它重连后重新提议。
+      @log.warn(
+        "直发接收停滞清理 id={Id} name={Name} bytesDone={Bytes} 超时={Timeout}",
+        [
+          Json::string(inc.id),
+          Json::string(inc.name),
+          Json::number(inc.bytes_done.to_double()),
+          Json::number(DIRECT_STALL_TIMEOUT_MS.to_double()),
+        ],
+      )
       self.cleanup_incoming(inc)
     }
   }
