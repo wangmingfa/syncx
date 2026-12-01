@@ -661,6 +661,7 @@ function visibleFiles(f: FolderInfo): TransferFile[] {
               :actions="folderActions(f)"
               :expanded="hoverFolderKey === folderKey(f) || railPinned === folderKey(f)"
               label="目录操作"
+              :context="f.path"
               @update:expanded="onRailExpand($event, folderKey(f))"
             />
           </div>

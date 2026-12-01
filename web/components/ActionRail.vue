@@ -47,6 +47,9 @@ const props = withDefaults(
     expanded?: boolean;
     /** 占位图标的无障碍名称。 */
     label?: string;
+    /** 操作对象(如目录路径):动作面板形态下显示在面板头部。贴底面板会盖住身后
+     *  的卡片,「遮罩交代在操作哪张卡」随之失效,头部不点名就无从知道对象。 */
+    context?: string;
     /** 展开方向,默认往左(目录卡同款)。 */
     direction?: RailDirection;
   }>(),
@@ -68,6 +71,19 @@ function onMoreClick(): void {
 /** 紧凑形态(触屏/窄窗):「更多」弹全屏遮罩的贴底动作面板。见头部取舍第 4 条。 */
 const compact = useCompactRail();
 const menuOpen = ref(false);
+
+/** 面板标题与无障碍名:有操作对象时拼上**完整路径**,一眼知道在动哪个目录。 */
+const sheetTitle = computed(() => {
+  const base = props.label ?? '更多操作';
+  return props.context ? `${base}:${props.context}` : base;
+});
+
+/**
+ * 头部可见行显示**完整路径**(用户明确要求,不能只点目录名):样式上收着放——
+ * 小字号、限两行省略、居中折行,避免之前 13px 加粗硬折两行的观感;title 悬浮
+ * 仍给全路径兜底。不剥结尾分隔符,原样展示。
+ */
+const contextPath = computed(() => props.context ?? '');
 
 // 拖宽窗口回到胶囊形态时把开着的动作面板收掉:留着它,下次拖窄会「凭空」又弹出,
 // 而用户记得自己明明关掉了(或者根本没开过第二张卡的)。
@@ -193,8 +209,11 @@ function menuDesc(a: RailAction): string {
   <Teleport to="body">
     <Transition name="guide">
       <div v-if="compact && menuOpen" class="modal-overlay rail-sheet__mask" @click.self="menuOpen = false">
-        <div class="modal rail-sheet" role="dialog" aria-modal="true" :aria-label="label ?? '更多操作'">
-          <div class="rail-sheet__head">{{ label ?? '更多操作' }}</div>
+        <div class="modal rail-sheet" role="dialog" aria-modal="true" :aria-label="sheetTitle">
+          <div class="rail-sheet__head" :class="{ 'has-target': !!context }">
+            <span class="rail-sheet__kind">{{ label ?? '更多操作' }}</span>
+            <span v-if="context" class="rail-sheet__target" :title="context">{{ contextPath }}</span>
+          </div>
           <div class="rail-menu" role="menu">
             <button
               v-for="a in actions"
@@ -419,6 +438,29 @@ function menuDesc(a: RailAction): string {
   padding: 2px 0 8px;
   /* 标题与动作列表之间也压一条线:否则标题读起来像第一项的说明 */
   border-bottom: 1px solid var(--border);
+}
+
+/* 有操作对象时头部转成上下两行:上行是「哪类操作」的小字说明,下行是**完整路径**。
+   没有对象时维持原来的单行居中。 */
+.rail-sheet__head.has-target {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.rail-sheet__target {
+  /* 完整路径,限两行省略:字号收小、不加粗,折行也不喧宾;超过两行的部分在
+     行尾省略,悬浮 title 里有全文兜底。break-all 保证长路径段也能断行。 */
+  max-width: 100%;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
+  word-break: break-all;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
 }
 
 .rail-menu {
