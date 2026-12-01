@@ -1,0 +1,5 @@
+# 统一行尾为 LF：仓库跨平台（macOS / Linux / Windows / termux）。
+# 工作区混入 CRLF 时，即便 blob 内容完全相同，git status 也会把文件标成已修改，
+# 并提示下次 git 操作会替换行尾。显式声明规则，保证任意机器上 checkout 都得到 LF；
+# text=auto 让 git 自动识别二进制文件，只对文本做行尾归一化。
+* text=auto eol=lf
