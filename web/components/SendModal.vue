@@ -413,6 +413,18 @@ function submitPath(): void {
 .send-target-row {
   min-height: 26px;
 }
+/* 复选框的 label 是 naive 的内部节点,默认 inline:里面 span 设的 overflow/ellipsis
+   对 inline 盒不生效,窄屏下长地址(如 SZ-xxx.local)整条冲出弹窗右缘(2026-12-01
+   移动端实测)。拉成可换行的 flex 行,各 span 的 flex/min-width/省略号才真正参与
+   布局 —— 地址放不下时缩到下一行、行内省略,而不是把弹窗顶破。 */
+.send-target-row :deep(.n-checkbox__label) {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  /* 换行后第二行贴着第一行:label 的行高留给文本,行距用 row-gap 给 */
+  row-gap: 2px;
+  min-width: 0;
+}
 .send-target-id {
   margin-left: 4px;
   font-family: var(--mono, ui-monospace, monospace);

@@ -296,4 +296,26 @@ const titleId = `modal-title-${useId()}`;
 .modal-actions > * {
   flex: 0 1 auto;
 }
+
+/* ---------- 移动端:内衬收一档 ----------
+   26px 内衬是桌面尺寸:~390px 视口下弹窗只剩 ~300px 正文,表单与长句都挤成一团
+   (2026-12-01 移动端实测)。600px 档位与 useCompactRail 的手机档一致。
+   三处必须一起改:overlay 的留白、.modal 的内衬、.modal-body 的负 margin/padding
+   (后者是「滚动条贴内壁」的算法,见上面 .modal-body 的注释,缺一即错位)。
+   调用方与复用者的双类覆盖(.rail-sheet.modal、.rail-sheet__mask.modal-overlay 等)
+   特异度 (0,2,0) 高于这里的单类,不受影响。 */
+@media (max-width: 600px) {
+  .modal-overlay {
+    padding: 10px;
+  }
+
+  .modal {
+    padding: 20px 16px 16px;
+  }
+
+  .modal-body {
+    margin-inline: -16px;
+    padding-inline: 16px;
+  }
+}
 </style>
