@@ -14,6 +14,9 @@ import type { CalendarOverrides } from '../src/holidays.js';
 /** 2026-10-10 是周六:补班则算工作日,无数据则按周六算休息。 */
 const SAT = new Date(2026, 9, 10, 12, 0);
 const MON = new Date(2026, 9, 12, 12, 0);
+/** 固定时钟(10 月):refresh 在 12 月会预取下一年(holidays.ts),不钉住日期,
+ * 「拉了几次 / 拉了哪些年」的断言会随运行月份翻脸(2026-12-01 本地实测)。 */
+const nowOct2026 = () => new Date(2026, 9, 1, 12, 0);
 
 type FetchLike = (
   url: string,
@@ -94,7 +97,11 @@ describe('holiday store 判定优先级', () => {
 
   it('把缓存写成独立文件,重启后仍生效;autoFetch=false 时不发请求', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'syncx-hol-'));
-    const first = makeStore({ configDir: dir, body: { days: [{ date: '2026-10-01', isOffDay: true }] } });
+    const first = makeStore({
+      configDir: dir,
+      body: { days: [{ date: '2026-10-01', isOffDay: true }] },
+      now: nowOct2026,
+    });
     await first.store.refresh();
     expect(existsSync(join(dir, 'holidays-2026.json'))).toBe(true);
     expect(first.urls).toEqual([DEFAULT_HOLIDAY_SOURCE.replace('{year}', '2026')]);
@@ -106,6 +113,7 @@ describe('holiday store 判定优先级', () => {
       sourceTemplate: () => DEFAULT_HOLIDAY_SOURCE,
       overrides: () => ({}),
       fetchImpl: vi.fn(() => Promise.reject(new Error('不该发请求'))) as never,
+      now: nowOct2026,
     });
     expect(second.isWorkday(new Date(2026, 9, 1, 12, 0))).toBe(false);
     expect(second.status().fetched).toBe(true);
@@ -138,6 +146,7 @@ describe('holiday store 判定优先级', () => {
         calls++;
         return { ok: false, status: 503, json: () => Promise.resolve(null) };
       }) as never,
+      now: nowOct2026,
     });
     await store.refresh();
     expect(calls).toBe(0); // 缓存已覆盖当年 → 不重复拉取

@@ -172,6 +172,15 @@ function saveConfigAtomically(
   renameSync(tmpPath, setup.configPath);
 }
 
+/** 读文件原文,失败返回占位串 —— 只为 dump 现场,不让二次异常盖掉原始失败。 */
+function safeRead(path: string): string {
+  try {
+    return readFileSync(path, 'utf8');
+  } catch {
+    return '(missing)';
+  }
+}
+
 /** 失败时打印 daemon 日志与目录内容,辅助定位。 */
 function dumpLogs(...setups: DaemonSetup[]): void {
   for (const s of setups) {
@@ -1061,25 +1070,36 @@ describe('learned peer address bookkeeping (stale replacement + self identity)',
       const b2 = await setupDaemon('b2', []);
       copyFileSync(join(b1.dir, 'device.key'), join(b2.dir, 'device.key'));
 
-      startDaemon(a, [`ws://127.0.0.1:${b1.peerPort}`], [b1.deviceId]);
-      await waitForDaemonReady(a);
-      const c1 = startDaemon(b1, [`ws://127.0.0.1:${a.peerPort}`], [a.deviceId]);
-      await waitFor(() => logOf(a).includes(`learned peer ${b1.deviceId}`));
-      expect(peersOf(a).some((p) => p.endsWith(`:${b1.peerPort}`))).toBe(true);
+      try {
+        startDaemon(a, [`ws://127.0.0.1:${b1.peerPort}`], [b1.deviceId]);
+        await waitForDaemonReady(a);
+        const c1 = startDaemon(b1, [`ws://127.0.0.1:${a.peerPort}`], [a.deviceId]);
+        await waitFor(() => logOf(a).includes(`learned peer ${b1.deviceId}`));
+        // 先等配置里可见再断言:代码里落盘在前、日志在后(6da24c5),但 CI 慢机上仍
+        // 实测到「日志已出现、读配置却没有」的一帧(run 125609114237,2026-11-30)。
+        // 与下方 b2 段同一手法:可见性交给 waitFor,断言只负责「最终必须成立」。
+        await waitFor(() => peersOf(a).some((p) => p.endsWith(`:${b1.peerPort}`)));
 
-      c1.kill('SIGTERM');
-      await new Promise((r) => c1.once('exit', () => r(null)));
+        c1.kill('SIGTERM');
+        await new Promise((r) => c1.once('exit', () => r(null)));
 
-      const c2 = startDaemon(b2, [`ws://127.0.0.1:${a.peerPort}`], [a.deviceId]);
-      await waitFor(() => logOf(a).includes(`dropped stale ws://127.0.0.1:${b1.peerPort}`));
-      await waitFor(() => peersOf(a).some((p) => p.endsWith(`:${b2.peerPort}`)));
-      expect(peersOf(a).some((p) => p.endsWith(`:${b1.peerPort}`))).toBe(false);
+        const c2 = startDaemon(b2, [`ws://127.0.0.1:${a.peerPort}`], [a.deviceId]);
+        await waitFor(() => logOf(a).includes(`dropped stale ws://127.0.0.1:${b1.peerPort}`));
+        await waitFor(() => peersOf(a).some((p) => p.endsWith(`:${b2.peerPort}`)));
+        expect(peersOf(a).some((p) => p.endsWith(`:${b1.peerPort}`))).toBe(false);
 
-      c2.kill('SIGTERM');
-      await stopChildren();
-      rmDir(a.dir);
-      rmDir(b1.dir);
-      rmDir(b2.dir);
+        c2.kill('SIGTERM');
+        await stopChildren();
+        rmDir(a.dir);
+        rmDir(b1.dir);
+        rmDir(b2.dir);
+      } catch (error) {
+        // 现场三件套:两侧 daemon 日志 + a 的 config.json 原文 —— 没有最后这条,
+        // 「日志说学到了、配置里却没有」的争议只能靠猜(2026-11-30 CI 即缺此证据)
+        console.log(`--- a config ---\n${safeRead(a.configPath)}`);
+        dumpLogs(a, b1, b2);
+        throw error;
+      }
     },
     60000,
   );
