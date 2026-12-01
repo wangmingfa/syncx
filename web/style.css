@@ -39,16 +39,6 @@
   padding: 0;
 }
 
-html {
-  /* 稳定滚动条槽位:待确认胶囊的 FLIP 补位动画会把文档滚动高度瞬态顶高约一个
-     胶囊高度(补位胶囊的反向 transform 压回原位 + 离开胶囊自己的 8px 位移),
-     内容高度贴近视口时滚动条随「出现/消失」来回抢占布局宽度,页面容器收窄又
-     撑开 —— 表现为所有胶囊水平抖一下。槽位常驻后瞬态溢出只发生在槽里,
-     布局宽度恒定,水平抖动消失。
-     overlay 滚动条(macOS 默认)宽度为 0,此属性等于空操作,无副作用。 */
-  scrollbar-gutter: stable;
-}
-
 body {
   background: var(--bg);
   color: var(--text);
@@ -1455,6 +1445,15 @@ html[data-theme='dark'] .chip-menu__item--danger {
 .offer-list {
   display: block;
   position: relative;
+  /* 把 FLIP 的瞬态溢出关在本容器内,替代原先 html 上的 scrollbar-gutter: stable:
+     补位胶囊的反向 transform 与离开胶囊的 +8px 位移都会把文档滚动高度顶过临界,
+     经典滚动条出现/消失会抢走 15px 布局宽度,表现为所有胶囊水平抖一下。
+     这里 clip 后溢出不再计入文档滚动区域,滚动条恒定 → 布局宽度恒定,
+     而且不必让**所有页面**常驻一条其实用不到的空白槽位。
+     overflow-clip-margin 只放宽「允许绘制」的边界(给胶囊阴影留余量),
+     不产生滚动区域,不会把溢出又放回文档。 */
+  overflow: clip;
+  overflow-clip-margin: 12px;
 }
 .offer-list .offer-pill + .offer-pill {
   margin-top: 12px;

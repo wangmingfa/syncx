@@ -64,7 +64,7 @@ watch(
       }
       const last = arr[arr.length - 1];
       if (!last || last.bytes !== t.bytesDone) arr.push({ t: now, bytes: t.bytesDone });
-      while (arr.length > 2 && now - arr[0].t > SPEED_WINDOW_MS) arr.shift();
+      while (arr.length > 2 && now - arr[0]!.t > SPEED_WINDOW_MS) arr.shift();
     }
     for (const id of [...speedSamples.keys()]) if (!live.has(id)) speedSamples.delete(id);
   },
@@ -95,11 +95,11 @@ onBeforeUnmount(stopTicker);
 function speedOf(t: DirectTransfer): number | null {
   const arr = speedSamples.get(t.id);
   if (!arr || arr.length < 2) return null;
-  const last = arr[arr.length - 1];
+  const last = arr[arr.length - 1]!;
   if (clock.value - last.t > SPEED_STALE_MS) return null;
-  const dt = (last.t - arr[0].t) / 1000;
+  const dt = (last.t - arr[0]!.t) / 1000;
   if (dt <= 0) return null;
-  const bytes = last.bytes - arr[0].bytes;
+  const bytes = last.bytes - arr[0]!.bytes;
   return bytes > 0 ? bytes / dt : null;
 }
 

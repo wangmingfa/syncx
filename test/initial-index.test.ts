@@ -200,7 +200,8 @@ describe('initial index exchange (fingerprint skip)', () => {
     });
     peer.beginInitialIndexExchange();
     peer.onIndexRequest();
-    expect(sentFull[0].map((e) => e.path)).toEqual(['a.txt', 'src/gone.ts']);
+    expect(sentFull).toHaveLength(1);
+    expect(sentFull[0]!.map((e) => e.path)).toEqual(['a.txt', 'src/gone.ts']);
   });
 
   it('dispose is idempotent and begin after dispose is a no-op', () => {
