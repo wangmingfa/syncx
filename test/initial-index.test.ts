@@ -180,6 +180,29 @@ describe('initial index exchange (fingerprint skip)', () => {
     expect(outcomes).toEqual([]);
   });
 
+  it('full snapshot omits tombstones of ignored paths, keeps everything else', () => {
+    // 2026-11-30 设备A首共享三四分钟冻结的根因之一:规则化之前的 4.7 万条
+    // rust/target 僵尸墓碑随全量快照外发,新端闸门空转照单全收、逐条 fsync。
+    // 闸门二本就丢弃这类条目,发端直接不发。非忽略路径的墓碑(删除传播载体)不受影响。
+    const { transport, sentFull } = fingerprintingTransport();
+    const mixed = new Map<string, IndexEntry>([
+      ['a.txt', entry('a.txt', [['dev-a', 1]], ['h0'])],
+      ['target/gone.o', { ...entry('target/gone.o', [['dev-a', 2]], ['h1']), deleted: true }],
+      ['src/gone.ts', { ...entry('src/gone.ts', [['dev-a', 3]], ['h2']), deleted: true }],
+    ]);
+    const peer = createSyncPeer({
+      transport,
+      localIndex: mixed,
+      executor: null as never,
+      readLocalBlock: () => Buffer.from(''),
+      deviceId: 'DEV-A',
+      readIgnoreLines: () => ['target/'],
+    });
+    peer.beginInitialIndexExchange();
+    peer.onIndexRequest();
+    expect(sentFull[0].map((e) => e.path)).toEqual(['a.txt', 'src/gone.ts']);
+  });
+
   it('dispose is idempotent and begin after dispose is a no-op', () => {
     const { transport, sentFull, sentFingerprints } = fingerprintingTransport();
     const peer = makePeer(transport, local);

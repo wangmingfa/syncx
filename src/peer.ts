@@ -522,7 +522,17 @@ export function createSyncPeer(deps: SyncPeerDeps): SyncPeer {
   /** 发一份「当时」的全量索引:兜底与 index-request 共用,保证拿到的快照不过期。 */
   function sendFullIndexSnapshot(): void {
     if (initialExchangeDisposed) return;
-    transport.sendEntries([...localIndex.values()], 'full');
+    // 过滤「本机忽略路径的墓碑」:接收闸门二(peer.ts:1216)对这类条目本就会丢弃(
+    // 「本机不碰它」= 安静分叉),发了也是噪声;更糟的是,弱机端首次共享时本地还没
+    // 收到 .gitignore,闸门空转,4.7 万条 rust/target 僵尸墓碑会被逐条 fsync 落库
+    // 拖死页面(2026-11-30 实测)。发端先过滤掉,既省带宽也堵死这条路径。
+    // 语义代价:对端若还没配规则、且盘上仍有这些文件,就收不到这批删除——但这正是
+    // 闸门二「本机不碰它」的哲学:本机规则不应隔空删对端盘上的东西。
+    const rules = currentIgnoreRules();
+    const filtered = [...localIndex.values()].filter(
+      (e) => !(e.deleted && isIgnoredPath(rules, e.path, false)),
+    );
+    transport.sendEntries(filtered, 'full');
   }
 
   /** 结算初始交换:撤兜底定时器。重复调用幂等。 */
@@ -1255,6 +1265,10 @@ export function createSyncPeer(deps: SyncPeerDeps): SyncPeer {
       const livePending = new Set<string>();
       // 本轮真正落地(receive/conflict 接收、应用对端墓碑)的远程条目:供 onLanded 中转给兄弟端
       const landed: IndexEntry[] = [];
+      // 待批量采纳的对端墓碑:循环内只做内存索引/中止在途/事件(零 IO 等待),
+      // 落库攒到循环后一次 applyDeletes(单事务)——逐条 applyDelete 是每条一次
+      // fsync,全量轮几万条删除会把弱机端事件循环压死(2026-11-30 设备A实测)
+      const deleteBatch: IndexEntry[] = [];
 
       for (const action of actions) {
         // 单文件暂停:该路径在本连接上双向冻结 —— 不外推、不落地、不应用删除,
@@ -1292,8 +1306,9 @@ export function createSyncPeer(deps: SyncPeerDeps): SyncPeer {
               // 分支),不会回声,故照常外推。
               if (!receiveOnly && localEntry && !remoteEntry?.deleted) sends.push(localEntry);
             } else if (relation === 'remote-newer' && remoteEntry) {
-              // 对端墓碑较新:本地删除。接收模式下同样执行——对端即权威源,删除也跟随
-              await executor?.applyDelete(action.path, remoteEntry);
+              // 对端墓碑较新:本地删除。接收模式下同样执行——对端即权威源,删除也跟随。
+              // 盘上探测与落库延后到循环尾批量执行(deleteBatch),内存侧动作照旧即时
+              deleteBatch.push(remoteEntry);
               localIndex.set(action.path, remoteEntry);
               // 该路径已在对端消失,中止本机在途接收,避免迟到块响应把它复活
               abortPending(action.path);
@@ -1456,6 +1471,16 @@ export function createSyncPeer(deps: SyncPeerDeps): SyncPeer {
             }
             break;
           }
+        }
+      }
+
+      // 批量落库本轮采纳的墓碑:mock 的 executor 可能没实现 applyDeletes(接口有、
+      // 测试替身常缺)——退回逐条 applyDelete,保持对旧替身的兼容与行为等价
+      if (deleteBatch.length > 0 && executor) {
+        if (executor.applyDeletes) {
+          executor.applyDeletes(deleteBatch);
+        } else {
+          for (const t of deleteBatch) await executor.applyDelete(t.path, t);
         }
       }
 

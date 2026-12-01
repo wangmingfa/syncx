@@ -861,3 +861,26 @@ describe('接收落地内存守卫', () => {
     }
   }, 60_000);
 });
+
+describe('applyDeletes (批量采纳对端墓碑)', () => {
+  it('盘上存在的移回收站,幽灵条目只落库;全部合并为单事务墓碑', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'syncx-delbatch-'));
+    const root = join(dir, 'share');
+    mkdirSync(root, { recursive: true });
+    const index = openIndexStore(join(dir, 'index.db'));
+    const executor = createLocalExecutor(root, index, join(root, '.syncx-trash'));
+    try {
+      writeFileSync(join(root, 'a.txt'), 'data');
+      const t1 = entry('a.txt', [['dev-a', 2]], [], 0, true);
+      const t2 = entry('ghost.bin', [['dev-a', 5]], [], 0, true);
+      executor.applyDeletes!([t1, t2]);
+      // 盘上真实文件被移走(回收站),从未见过的幽灵只落库、不炸
+      expect(existsSync(join(root, 'a.txt'))).toBe(false);
+      expect(index.getEntry('a.txt')).toMatchObject({ deleted: true, version: new Map([['dev-a', 2]]) });
+      expect(index.getEntry('ghost.bin')).toMatchObject({ deleted: true });
+    } finally {
+      index.close();
+      rmDir(dir);
+    }
+  });
+});

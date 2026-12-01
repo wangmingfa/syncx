@@ -84,6 +84,14 @@ export interface LocalExecutor {
   verifySampledSlots(samples: readonly SlotSample[]): SlotVerdict[];
   applyDelete(path: string, tombstone: IndexEntry): Promise<void>;
   /**
+   * 批量采纳对端墓碑:逐条 existsSync 探测 + 移回收站(仅盘上真实存在时),
+   * 落库走 `saveEntries` 单事务。全量索引交换动辄几万条删除,逐条 `applyDelete`
+   * 是逐条 autocommit(每条一次 fsync,indexstore.ts:14 注释自己写的坑),
+   * 弱机端会把事件循环压死几分钟(2026-11-30 设备A首共享实测)。
+   * 可选:调用方(peer.ts)缺实现时退回逐条 applyDelete,测试替身可不实现。
+   */
+  applyDeletes?(tombstones: IndexEntry[]): void;
+  /**
    * 双方都改过同一份文件:本地内容保留成 `.sync-conflict-` 副本,远端内容落地。
    * `handle` 是远端内容**已经收齐**的接收句柄(同一管线 beginReceive 拿到的那个);
    * 先 preflight 再动本地文件,校验不过时本地保持原样。
@@ -670,6 +678,18 @@ export function createLocalExecutor(
         moveToTrash(path);
       }
       index.saveEntry(tombstone);
+    },
+    applyDeletes(tombstones: IndexEntry[]): void {
+      if (tombstones.length === 0) return;
+      // 逐条探测盘上文件并移回收站(廉价 stat),落库合并成单事务:几万条删除
+      // 从「几万次 autocommit fsync」收敛成一次,不再压死事件循环(见接口注释)。
+      for (const tombstone of tombstones) {
+        const target = resolvePath(tombstone.path);
+        if (existsSync(target) && statSync(target).isFile()) {
+          moveToTrash(tombstone.path);
+        }
+      }
+      index.saveEntries(tombstones);
     },
     async applyConflict(
       path: string,

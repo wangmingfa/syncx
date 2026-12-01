@@ -1322,19 +1322,21 @@ export class SyncSessionManager {
     //  - 硬忽略路径:历史条目(含墓碑)直接断根。旧版本曾把 .git 当普通内容索引
     //    (2026-09-15 事故),这些遗留条目是删除传播的种子——清掉后配合
     //    filterIndexedEntries 的过滤,本机再不可能就 .git 外推任何东西。
-    //  - 用户级规则命中的**活条目**:规则加入之前扫进去的条目(如 .gitignore 补
-    //    target/ 之前的 rust/target 构建产物,2026-11-23 实测 10.4 万条)早已被
-    //    filterIndexedEntries 挡在 localIndex 之外,但仍滞留在库里白占空间;一并
-    //    摘除,把库收敛回真实内容。
-    //  两类都**不产生墓碑**(computeTombstones 拒绝忽略路径墓碑的同一理由:墓碑会把
-    //  对端的真实文件删进回收站);静默摘除让两端各自收敛。墓碑(deleted=1)对用户级
-    //  规则是删除传播的载体,按 filterIndexedEntries 的口径保留,只摘活条目。
+    //  - 用户级规则命中的条目(活条目与墓碑都摘):规则加入之前扫进去的条目(如
+    //    .gitignore 补 target/ 之前的 rust/target 构建产物,2026-11-23 实测 10.4 万条)
+    //    早已被 filterIndexedEntries 挡在 localIndex 之外,但仍滞留在库里白占空间;
+    //    一并摘除,把库收敛回真实内容。
+    //  墓碑也摘的理由(2026-12-01):忽略路径的墓碑已**没有任何消费者**——入向闸门二
+    //  会把它们丢弃(带同规则的端),全量快照过滤(peer.ts sendFullIndexSnapshot)不再
+    //  外发,computeTombstones 也不再新造。留着只剩三害:每次启动全表加载的固定税、
+    //  指纹含僵尸致交换退化、无规则的旧端收到后会被本机规则隔空删文件(与「安静分叉」
+    //  哲学相反)。摘除同样**不产生新墓碑**,两端各自静默收敛。
     const purgeable = new Set(
       stored
         .filter(
           (entry) =>
             !f.pausedFiles?.includes(entry.path) &&
-            (isHardIgnored(entry.path) || (!entry.deleted && isIgnoredPath(loadRules, entry.path, false))),
+            (isHardIgnored(entry.path) || isIgnoredPath(loadRules, entry.path, false)),
         )
         .map((entry) => entry.path),
     );
@@ -1368,12 +1370,11 @@ export class SyncSessionManager {
    * 长期滞留 —— 指纹永远含这些僵尸,对端每次会话都因指纹不等索要全量索引,弱机端
    * (手机)要反复消化几万条,追平从秒级退化到分钟级。
    *
-   * 只摘**非墓碑**:墓碑(deleted=1)是删除传播的载体,按 filterIndexedEntries 的口径
-   * 保留;单文件暂停的路径双向冻结,同样不动。摘除**不产生墓碑** —— 与
-   * computeTombstones 拒绝忽略路径墓碑同一理由(墓碑会把对端的真实文件删进回收站);
-   * 静默摘除让两端各自收敛:对端升级到带同款清理的版本后,它自己的扫描也会摘掉这些
-   * 条目,指纹重新一致。过渡期(对端旧版本)它会在全量交换时把这些条目回推,本机
-   * 接收闸门按现行规则过滤,不落盘 —— 有噪声、无损伤。
+   * 活条目与墓碑都摘(2026-12-01 放宽):忽略路径的墓碑已无消费者——入向闸门二丢弃、
+   * 全量快照过滤不外发、computeTombstones 不再新造,留着只剩启动全表加载税与
+   * 「无规则旧端被本机规则隔空删文件」的反向伤害(理由详见装载期回溯清理的注释);
+   * 单文件暂停的路径双向冻结,不动。摘除**不产生新墓碑**,两端各自静默收敛:
+   * 对端带同款清理时它自己也会摘掉,指纹重新一致。
    */
   private purgeNowIgnoredEntries(folder: FolderState, rules: IgnoreRule[]): void {
     const key = folder.ignoreLines.join('\n');
@@ -1381,7 +1382,7 @@ export class SyncSessionManager {
     this.lastPurgeRulesKey.set(folder.id, key);
     const removed: string[] = [];
     for (const [path, entry] of folder.localIndex) {
-      if (entry.deleted || folder.config.pausedFiles?.includes(path) === true) continue;
+      if (folder.config.pausedFiles?.includes(path) === true) continue;
       if (!isIgnoredPath(rules, path, false)) continue;
       folder.index.removeEntry(path);
       folder.localIndex.delete(path);

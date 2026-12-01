@@ -16,8 +16,10 @@ import { rmDir } from './helpers.js';
  * 实测:.gitignore 漏配 target/ 时 rust/target 十万级构建产物滞留索引,把弱机端的
  * 每次全量对账拖到分钟级)不会被追认删除。用例钉死两条口径:
  *  1. 活条目在规则加入后的首轮扫描被摘除(库 + localIndex 双侧);
- *  2. 墓碑(deleted=1)保留 —— 它是删除传播的载体(filterIndexedEntries 同口径),
- *     摘墓碑会让「规则化之前发生的真实删除」无法传播到对端。
+ *  2. 忽略路径的墓碑同样摘除(2026-12-01 放宽)—— 它已无消费者:入向闸门二丢弃、
+ *     全量快照过滤不外发、computeTombstones 不再新造;留着只剩启动全表加载税、
+ *     指纹含僵尸、无规则旧端被隔空删文件三害(设备A首共享三四分钟冻结的根因)。
+ *     非忽略路径的墓碑不受影响,删除传播照常(见第三条断言)。
  */
 
 function boot(prefix: string): { dir: string; share: string; manager: SyncSessionManager; key: string } {
@@ -66,22 +68,28 @@ describe('回溯清理:ignore 规则变更后,滞留条目从索引/localIndex �
     }
   });
 
-  it('墓碑保留:规则化之前的真实删除仍能传播,回溯清理不吞墓碑', async () => {
+  it('忽略路径的墓碑一并摘除;非忽略路径的墓碑原样保留(删除传播不受影响)', async () => {
     const h = boot('syncx-purge-tomb-');
     try {
       mkdirSync(join(h.share, 'target'), { recursive: true });
+      mkdirSync(join(h.share, 'src'), { recursive: true });
       writeFileSync(join(h.share, 'keep.txt'), 'keep');
       writeFileSync(join(h.share, 'target', 'gone.o'), 'junk');
+      writeFileSync(join(h.share, 'src', 'gone.ts'), 'code');
       await h.manager.runScan(); // 首扫入库
 
       rmSync(join(h.share, 'target'), { recursive: true });
+      rmSync(join(h.share, 'src', 'gone.ts'));
       await h.manager.runScan(); // 规则未变:真实删除正常生成墓碑
       const db = openIndexStore(folderIndexPath(h.dir, h.key));
       expect(db.getEntry('target/gone.o')?.deleted).toBe(true);
+      expect(db.getEntry('src/gone.ts')?.deleted).toBe(true);
 
       writeFileSync(join(h.share, '.gitignore'), 'target/\n');
-      await h.manager.runScan(); // 规则变更:回溯清理只摘活条目,墓碑原样保留
-      expect(db.getEntry('target/gone.o')?.deleted).toBe(true);
+      await h.manager.runScan(); // 规则变更:回溯清理摘 target/ 的活条目与墓碑
+      expect(db.getEntry('target/gone.o')).toBeUndefined();
+      // 非忽略路径的墓碑是删除传播的载体,绝不误伤
+      expect(db.getEntry('src/gone.ts')?.deleted).toBe(true);
       expect(db.getEntry('keep.txt')).toBeDefined();
       db.close();
     } finally {
