@@ -24,11 +24,13 @@ fn[T] unwrap_or_panic(o : T?, what : String) -> T {
 }
 
 ///|
-/// 造一个唯一临时目录(幂等:目录名带毫秒时间戳,每轮测试各用各的)。
+/// 造一个唯一临时目录。用 @fs.tmpdir 而不是「毫秒时间戳 + tag」:后者在
+/// 并行测试进程撞同一毫秒 + 同名 tag 时会得到完全相同的路径,一个进程
+/// 写 shim 脚本、另一个 exec 它,Linux 上报 ETXTBSY(Text file busy),
+/// 本地 macOS 不复现。@fs.tmpdir 的目录名带 PID + 随机数且原子创建,
+/// 跨进程绝不重复。
 async fn git_tmp_dir(tag : String) -> String {
-  let dir = "/tmp/syncx-mb-git-\{tag}-\{@daemon.now_ms()}"
-  @fs.mkdir(dir, recursive=true, allow_exist=true)
-  dir
+  @fs.tmpdir(prefix="syncx-mb-git-\{tag}")
 }
 
 ///|
@@ -552,10 +554,16 @@ async fn install_git_shim(
   let repo_real = resolved.trim().to_owned()
   let branch = commit_script.replace(old="{REAL}", new=real)
   let shim_dir = git_tmp_dir("shim-\{tag}")
+  // 先写 .tmp 再原子 rename 到 git:async fs 的 write_file 靠 defer 关 fd,
+  // CI(Linux)上若脚本刚写完就被紧随其后的 git 调用 exec,会撞 ETXTBSY
+  // (Text file busy)—— 本地 macOS 不复现。rename 后 exec 看到的是完整的
+  // 新 inode,与写 fd 是否收尾无关;旧 fd 仍指向 .tmp 的旧 inode,不冲突。
+  let tmp = "\{shim_dir}/git.tmp"
   @fs.write_file(
-    "\{shim_dir}/git",
+    tmp,
     "#!/bin/sh\nif [ \"$1\" = \"commit\" ] && [ \"$(pwd -P)\" = \"\{repo_real}\" ]; then\n\{branch}\nfi\nexec \{real} \"$@\"\n",
   )
+  @fs.rename(tmp, "\{shim_dir}/git")
   @fs.chmod("\{shim_dir}/git", 0o755)
   let orig_path = @env.get_env_var("PATH").unwrap_or("")
   @env.set_env_var("PATH", "\{shim_dir}:\{orig_path}")
