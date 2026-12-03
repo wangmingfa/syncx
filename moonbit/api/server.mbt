@@ -825,6 +825,10 @@ pub fn build_app(options : ApiOptions) -> @mocket.App {
   // POST /api/direct/file 分流给 stream_direct_upload(见 api/direct.mbt)。
   let app = @mocket.App(max_body_size=134217728)
   app.use_middleware(auth_middleware(options), base_path="/api")
+  // 服务端渲染的同步记录页也要过同一张门(对齐 Rust:整张路由表统一过门)。
+  // 它不在 /api 子树下,所以单独按前缀挂一次 —— 页面里带路径与设备 id,
+  // 不能比 API 更宽松。
+  app.use_middleware(auth_middleware(options), base_path="/history")
   // 免认证面
   app.get("/health", _event => health_json())
   app.get("/api/auth", event => handle_auth_info(options, event))
@@ -843,6 +847,9 @@ pub fn build_app(options : ApiOptions) -> @mocket.App {
   // 数据与另两个后端共用 <configDir>/history/*.jsonl,见 api/history.mbt。
   app.get("/api/folders/history", event => handle_folder_history(options, event))
   app.get("/api/history", event => handle_global_history(options, event))
+  // 同步记录页(fallback UI,服务端渲染、无 JS):与 /api/history 同源同口径,
+  // 见 api/history_page.mbt。过上面的 /history 认证门。
+  app.get("/history", event => handle_history_page(options, event))
   app.post("/api/folders/history/clear", event => {
     handle_clear_folder_history(options, event)
   })

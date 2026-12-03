@@ -111,6 +111,8 @@ pub async fn handle_git_unpushed(ApiOptions, @mocket.MocketEvent) -> &@mocket.Re
 
 pub async fn handle_global_history(ApiOptions, @mocket.MocketEvent) -> &@mocket.Responder
 
+pub async fn handle_history_page(ApiOptions, @mocket.MocketEvent) -> &@mocket.Responder
+
 pub async fn handle_list_devices(ApiOptions, @mocket.MocketEvent) -> &@mocket.Responder
 
 pub async fn handle_list_empty_dirs(ApiOptions, @mocket.MocketEvent) -> &@mocket.Responder

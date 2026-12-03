@@ -27,18 +27,9 @@ const MAX_CONFLICT_ITEMS : Int32 = 50
 const DAY_MS : Int64 = 86_400_000L
 
 ///|
-/// 两位补零(月份/日期)。
-fn pad2(n : Int32) -> String {
-  if n < 10 {
-    "0\{n}"
-  } else {
-    "\{n}"
-  }
-}
-
-///|
 /// 毫秒时间戳 → 指定时区下的日期键 `YYYY-MM-DD`。解析失败返回空串
 /// (与 Rust `day_key` 同口径;这种日子的事件只会漏进趋势,不会让整份报告失败)。
+/// 补零复用 `timefmt.mbt` 的 `pad2`(同包内一份)。
 pub fn report_day_key(ts : Int64, zone : @time.Zone) -> String {
   let zdt = @time.unix(ts / 1000L, zone~) catch { _ => return "" }
   "\{zdt.year()}-\{pad2(zdt.month())}-\{pad2(zdt.day())}"

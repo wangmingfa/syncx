@@ -12,7 +12,8 @@
  *  4. 两侧 /api/folders/history 都能查到「对端推来的那个文件」(direction=remote
  *     且 deviceId 指向对端)—— 验同步历史的写入、落盘路径与查询接口三端同源;
  *  5. 两侧 /api/report/weekly 都回得出一份「days 恒 7 格、逐日之和等于总数」的
- *     周报 —— 验周报路由与本地时区切日聚合在活体进程里真的接线了。
+ *     周报 —— 验周报路由与本地时区切日聚合在活体进程里真的接线了;
+ *  6. 两侧 /history 都回得出渲染好的 HTML 表格 —— 验 fallback 页的路由与认证门。
  *
  * 用法(需先构建三后端产物):
  *   npm run smoke:backends -- node-moonbit
@@ -249,6 +250,21 @@ const run = async () => {
     return x && y;
   }, 40_000, '两侧同步周报可读且逐日守恒');
   log('判据 5 通过:同步周报跨后端可读');
+
+  // 判据 6:服务端渲染的 /history 页(fallback UI)。只验「页面出得来且真的渲染了
+  // 表格」—— 表格内容的口径由三端各自的单测钉住,这里证明的是活体进程里路由与
+  // 认证门都接对了(Accept: text/html 拿到的是 HTML 而不是 JSON)。
+  const pageOk = async (port, token) => {
+    const res = await fetch(`http://127.0.0.1:${port}/history`, {
+      headers: { Authorization: `Bearer ${token}`, Cookie: `syncx_session=${token}` },
+    });
+    if (!res.ok) return false;
+    const html = await res.text();
+    return html.includes('同步记录') && html.includes('<table>');
+  };
+  const [pageA, pageB] = await Promise.all([pageOk(CTRL_A, TOKEN_A), pageOk(CTRL_B, TOKEN_B)]);
+  if (!pageA || !pageB) throw new Error('两侧 /history 页渲染失败');
+  log('判据 6 通过:同步记录页服务端渲染正常');
   log(`全部通过:${pairName}`);
 };
 

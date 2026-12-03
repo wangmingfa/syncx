@@ -66,6 +66,11 @@
       零活动目录也列、截断判定看目录最早记录是否贴到窗口首日、`drift` 不进趋势。
       实现在 `moonbit/daemon/report.mbt`(纯聚合 + 采集)与 `moonbit/api/report.mbt`(路由),
       时区在前者解析(api 包刻意不带时区依赖);固定时区(+08:00 vs UTC)的切日边界有单测钉住。
+- [x] **同步记录页 `/history`**(2026-12-03 补齐 MoonBit,三端齐):服务端渲染、无 JS 可用的
+      fallback 表格(最近 200 条、时间倒序、动作中文化、冲突行标色、空历史给提示),
+      实现在 `moonbit/api/history_page.mbt`,时间文案由 `daemon/timefmt.mbt` 提供。
+      认证门按前缀 `/history` 单独挂一次(页面不比 API 宽松);转义用 `replace_all`。
+      真机侧由联调脚本**判据 6**复验(两侧都拿到渲染好的 HTML 表格)。
 
 ## 中期(特色差异化)
 
