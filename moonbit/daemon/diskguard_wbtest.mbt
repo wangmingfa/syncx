@@ -58,6 +58,8 @@ async test "partial_received_bytes: 只按 manifest 位图算,指纹不符归零
   let block = @core.BLOCK_SIZE.to_int64()
   let entry = guard_entry("big.bin", block * 2L, ["aa", "bb"])
   let paths = partial_paths("\{root}/big.bin")
+  // 位图与 tmp 必须成对:tmp 不在时守卫记 0(begin 会整对作废重来)
+  @fs.write_file(paths.tmp, b"", create_mode=CreateOrTruncate)
   // 只收了第一块:位图置 0 号槽
   let bitmap = SlotBitmap::new(2)
   bitmap.set(0)
@@ -81,6 +83,9 @@ async test "partial_received_bytes: 只按 manifest 位图算,指纹不符归零
   assert_eq(partial_received_bytes(root, other, false), 0L)
   // 没有中间态
   assert_eq(partial_received_bytes(root, guard_entry("none.bin", 8L, ["ee"]), false), 0L)
+  // 只有位图、tmp 没了:不扣(否则会低估需求,放行一次注定写失败的接收)
+  @fs.remove(paths.tmp)
+  assert_eq(partial_received_bytes(root, entry, false), 0L)
 }
 
 ///|
@@ -92,6 +97,11 @@ async test "estimate_inbound_bytes: 扣本地释放与在途中间态,send/delet
   // 盘上已收第一块(与上一条测试同款 manifest)
   let bitmap = SlotBitmap::new(2)
   bitmap.set(0)
+  @fs.write_file(
+    partial_paths("\{root}/big.bin").tmp,
+    b"",
+    create_mode=CreateOrTruncate,
+  )
   write_manifest(
     partial_paths("\{root}/big.bin").manifest,
     {

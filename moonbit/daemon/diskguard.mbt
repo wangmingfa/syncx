@@ -52,7 +52,8 @@ pub fn disk_allows(free : Int64?, needed : Int64) -> Bool {
 ///
 /// 只读 manifest + 位图,**不校验块内容** —— 与 Node `executor.partialBytes`
 /// 同口径:守卫要的是「还有多少要写」的量级,不是一份可信的续传状态;真续传
-/// 时 PartialStore::begin 会逐槽回读验哈希。
+/// 时 PartialStore::begin 会逐槽回读验哈希。位图在、tmp 不在则记 0(begin
+/// 会把这对中间态整份作废重来,那部分字节不构成「已经占掉的空间」)。
 ///
 /// 块口径必须与 open_receive 同一个 plan_cdc:口径不同则指纹与槽位数都不同,
 /// manifest 读不出来,这段扣减就白做(偏保守:多算需求,不会写坏数据)。
@@ -65,6 +66,12 @@ async fn partial_received_bytes(
     _ => return 0L
   }
   let paths = partial_paths(target)
+  // 位图在、tmp 不在 = 没有字节可扣(begin 会把这对中间态整份作废重来)。
+  // 先 stat 一次:全量首同步时绝大多数条目根本没有中间态,省掉一次 open 失败。
+  let has_tmp = @fs.exists(paths.tmp) catch { _ => false }
+  if !has_tmp {
+    return 0L
+  }
   let hashes = slot_hashes(entry, cdc) catch { _ => return 0L }
   let slots = hashes.length()
   if slots == 0 {
