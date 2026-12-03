@@ -38,7 +38,7 @@ use crate::diff::{
 };
 use crate::update;
 
-use super::{PeerFile, PeerSnapshot, RuntimeOps};
+use super::{PeerFile, PeerSnapshot, RuntimeOps, SyncRecord};
 
 /// 一片快照带多少条索引。
 pub const SNAPSHOT_CHUNK_ENTRIES: usize = 2000;
@@ -529,11 +529,14 @@ pub fn apply_file_sync(
             .map_err(|error| OpError::Failed(error.to_string()))?;
         ops.record_event(
             folder_id,
-            path,
-            "update",
-            "remote",
-            Some(device_id),
-            Some(syncx_api::auth::now_ms() - t0),
+            SyncRecord {
+                path,
+                action: "update",
+                direction: "remote",
+                device_id: Some(device_id),
+                duration_ms: Some(syncx_api::auth::now_ms() - t0),
+                drift: None,
+            },
         );
     } else {
         let target = match content {
@@ -564,11 +567,14 @@ pub fn apply_file_sync(
         }
         ops.record_event(
             folder_id,
-            path,
-            "update",
-            "local",
-            Some(device_id),
-            Some(syncx_api::auth::now_ms() - t0),
+            SyncRecord {
+                path,
+                action: "update",
+                direction: "local",
+                device_id: Some(device_id),
+                duration_ms: Some(syncx_api::auth::now_ms() - t0),
+                drift: None,
+            },
         );
     }
     ops.notify_hub();

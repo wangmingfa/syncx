@@ -2406,6 +2406,7 @@ name = "syncx-daemon"
 version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
+ "libc",
  "notify",
  "notify-debouncer-full",
  "rusqlite",

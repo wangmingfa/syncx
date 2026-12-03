@@ -13,9 +13,13 @@
 //! - [`executor`][]:唯一动本地文件的一层 —— 落地、删除、冲突、版本;
 //! - [`peer`][]:一条对端连接上的会话层(规划应用、块请求、收齐判定);
 //! - [`watcher`][]:文件系统监听驱动的事件聚合与失效巡检(事件只当触发器);
+//! - [`diskguard`][]:接收侧磁盘空间守卫(量盘 + 水位);
+//! - [`drift`][]:drift 哨兵的判定侧(抽样审计,只报不修);
 //! - [`actor`][]:把上述能力串成单线程状态机,对外只暴露命令与状态快照。
 
 pub mod actor;
+pub mod diskguard;
+pub mod drift;
 pub mod driver;
 pub mod entry;
 pub mod executor;

@@ -90,14 +90,17 @@
       与「同设备重连顶掉旧会话」两处都调 `release_claims`)。`in_flight_receives`(镜像提交
       drain 闸的判据)随之改成「60 秒内续期过的认领数」,块响应到达即续期,慢链路不被误判停滞。
       单测见 `daemon/ledger_test.mbt`(同版本只规划一份 / 拆除后立刻可接手 / 不同版本照常规划)。
-- [x] **磁盘空间守卫**(2026-12-03 补齐 MoonBit:接收侧判定与重放对齐 Node):`daemon/diskguard.mbt`
+- [x] **磁盘空间守卫**(2026-12-03 补齐 MoonBit 与 Rust,三端齐):`daemon/diskguard.mbt` / `daemon/diskguard.rs`
       量盘(statvfs,`disk.c` 自带 stub)+ `disk_allows`(净需 + 256MB 水位)+ `estimate_inbound_bytes`
       (扣掉被覆盖本地文件的释放体积与盘上已收的中间态,后者只读 manifest 位图)。`execute_plan`
       规划后判一次,不足就整轮跳过 receive/conflict(删除与外推照常),那轮索引原文挂在会话上;
       扫描心跳复检空间恢复后 `retry_disk_blocked` 原样重放,仍不足则继续等。量不到盘 = 放行。
       遗留:目录卡错误横幅(`folderErrors`)未接,拦下只记日志 + `/api/status` 带 `diskBlocked: true`;
-      按需同步占位未接线,故无「按需 receive 不占盘」的排除项。顺带订正 README:Rust 的
-      `check_disk_space` 装配时恒为 `None`,同步接收这条路上本来就没有判定(直发收件是另一套)。
+      按需同步占位未接线,故无「按需 receive 不占盘」的排除项。Rust 侧判定逻辑本来就在
+      (`Peer::on_peer_index` 的 `check_disk_space` 钩子 + `disk_blocked` 重放),2026-12-03 补的是装配
+      与暴露面:钩子接 `daemon/diskguard.rs` 的 `statvfs` 量盘(量不到 = 放行,Windows 目标即此路径)、
+      扫描尾 `retry_disk_blocked`、目录级状态按各连接汇总成 `folderErrors` 的 `disk-blocked` 横幅。
+      测试:`diskguard` 三例 + 两条集成用例(1 PiB 宣告零块请求 / 体积回落后放行并真的开始收)。
 - [x] **中转转发**(2026-12-03 补齐 MoonBit,三端齐,ADR-0014):`daemon/relay.mbt` 把一条会话
       落地的条目以 `delta + relayed=true` 转给同目录其它会话(排除来源端),应用对端墓碑也转 ——
       否则 hub 应用删除后兄弟端要等重连做 full 才补删。只在 `!full && !receive_only` 时转;
@@ -105,13 +108,16 @@
       `openPending` 时就转(靠 23 次块重试覆盖「对端还没落地」的空窗),MoonBit 的块重试只有
       3 次 / 15 秒,提前转会令兄弟端耗尽重试放弃整条接收 —— 所以等真正落地后再转,链路串行
       但每条转发都立刻供得出内容。测试 `daemon/relay_test.mbt` 四例。
-- [x] **drift 哨兵**(2026-12-03 补齐 MoonBit,ADR-0022;Rust 仍无):`daemon/drift.mbt` 是纯判定,
+- [x] **drift 哨兵**(2026-12-03 补齐 MoonBit 与 Rust,三端齐,ADR-0022):`daemon/drift.mbt` / `daemon/drift.rs` 是纯判定,
       两道检查按数据来源分开挂 —— **A 宣告 vs 宣告**在 `execute_plan` 末尾(零 IO,本会话在收/在供
       就跳过),**B 宣告 vs 磁盘**在 `do_scan` 末尾(每槽一次定位读 + 一次 sha256,验盘前先用
       `Entry::is_unchanged` 挡掉索引已过期的条目)。默认 8 条 / 30 分钟,`SYNCX_DRIFT_SAMPLE_N` /
       `SYNCX_DRIFT_INTERVAL_MS` 可覆盖(0 = 关)。检出按 `kind|path|slot|detail` 与上一轮比指纹去重
       后落同步历史(`action="drift"`,`unreadable` 不入库),日志里计数行每轮照打。测试:
       `daemon/drift_wbtest.mbt` 六例 + `daemon/drift_test.mbt` 两例(声明漂移 / 盘上不符各记一条)。
+      Rust 侧同一套口径:`daemon/drift.rs`(纯判定 + 九例单测)+ `actor.rs`(目录级节流、A 挂每轮
+      对端索引、B 挂扫描尾、检出转 `SyncEvent::drift` 走 `drain.events` 落历史),另有两条集成用例
+      (同版本不同内容 / 篡改字节且把 mtime 复原)。
 
 ## 中期(特色差异化)
 

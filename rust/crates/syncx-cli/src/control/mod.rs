@@ -95,6 +95,35 @@ pub struct DialRequest {
     pub device_id: String,
 }
 
+/// drift 检出写进同步历史时附带的三件证据(`action = "drift"` 才有)。
+///
+/// 只在装配层出现:`syncx-daemon` 的 `SyncEvent` 已经带齐,这里只是把它搬到
+/// `syncx-api` 的落盘结构上,免得 `record_event` 再长三个参数。
+pub struct DriftEvidence<'a> {
+    /// `declared`(版本相等而两份宣告的内容不同)/ `disk`(宣告与盘上字节不符)。
+    pub kind: &'a str,
+    /// 块槽位;`-1` = 整体性不符。
+    pub slot: i64,
+    /// 指纹对比证据(已排好版,直接进时间线)。
+    pub detail: &'a str,
+}
+
+/// 一条同步记录的其余字段。
+///
+/// 与 `folder_id` 分开传是为了让 [`RuntimeOps::record_event`] 保持在可读的参数
+/// 数量内:字段已经凑到 6 个,再平铺就要靠 `#[allow(too_many_arguments)]` 遮。
+pub struct SyncRecord<'a> {
+    pub path: &'a str,
+    /// `add` / `update` / `delete` / `conflict` / `drift`。
+    pub action: &'a str,
+    /// `local` / `remote`。
+    pub direction: &'a str,
+    pub device_id: Option<&'a str>,
+    pub duration_ms: Option<i64>,
+    /// 仅 drift 检出带证据;其余动作为 `None`。
+    pub drift: Option<DriftEvidence<'a>>,
+}
+
 /// 会话装配本体。所有字段都是 `Send + Sync`,可整体 `Arc` 到路由层。
 pub struct RuntimeOps {
     pub identity: Arc<DeviceIdentity>,
@@ -814,24 +843,19 @@ impl RuntimeOps {
     }
 
     /// 写一条同步记录。历史库只按目录分文件,写失败只记日志,不打断同步。
-    pub fn record_event(
-        &self,
-        folder_id: &str,
-        path: &str,
-        action: &str,
-        direction: &str,
-        device_id: Option<&str>,
-        duration_ms: Option<i64>,
-    ) {
+    pub fn record_event(&self, folder_id: &str, record: SyncRecord<'_>) {
         let store = HistoryStore::new(self.config_path.clone(), Some(2000));
         let _ = store.record(syncx_api::history::SyncEvent {
             ts: syncx_api::auth::now_ms(),
             folder_id: folder_id.to_string(),
-            path: path.to_string(),
-            action: action.to_string(),
-            direction: direction.to_string(),
-            device_id: device_id.map(str::to_string),
-            duration_ms,
+            path: record.path.to_string(),
+            action: record.action.to_string(),
+            direction: record.direction.to_string(),
+            device_id: record.device_id.map(str::to_string),
+            duration_ms: record.duration_ms,
+            kind: record.drift.as_ref().map(|d| d.kind.to_string()),
+            slot: record.drift.as_ref().map(|d| d.slot),
+            detail: record.drift.as_ref().map(|d| d.detail.to_string()),
         });
     }
 

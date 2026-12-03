@@ -27,6 +27,11 @@ thiserror = "2"
 notify = "8.2"
 notify-debouncer-full = "0.7"
 
+# 磁盘守卫要 statvfs(`diskguard::free_bytes_at`)。只给 Unix 目标:Windows 上的
+# GetDiskFreeSpaceExW 分支无法在开发机编译验证,守卫在那边按「量不到盘 = 放行」降级。
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 # 端到端示例(`examples/rust_peer.rs`)要能被 Node 测试观察:开启 RUST_LOG 才有输出。
 tracing-subscriber.workspace = true

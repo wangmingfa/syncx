@@ -15,7 +15,7 @@
 //! 网络驱动**不在**本模块:连接上的收发由 `syncx-net` 的 async task 负责,收进来的
 //! 帧转成 [`Cmd::PeerIndex`] 等命令投递回来。这样「谁碰状态」只有一条路。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{mpsc, Arc, Mutex};
@@ -24,11 +24,13 @@ use syncx_core::ignore::{is_hard_ignored, IgnoreRuleset};
 use syncx_core::plan::IndexEntry;
 use syncx_net::wire::{WireBlockRequest, WireBlockResponse, WireEntry};
 
+use crate::drift::{self, DriftFinding, DriftKind, DriftPair, DriftReport, SlotSample};
 use crate::entry::StoredEntry;
-use crate::executor::LocalExecutor;
+use crate::executor::{resolve_share_path, LocalExecutor};
 use crate::indexstore::{IndexCounts, IndexStore, StoreError};
 use crate::peer::{
     ConflictPolicy, IndexMode, Outbound, Peer, PeerDeps, Progress, SharedIndex, SharedLedger,
+    SyncEvent,
 };
 use crate::scanner::{scan_folder, ScanDiff};
 
@@ -56,8 +58,23 @@ pub struct Folder {
     pub baseline_pending: bool,
     /// 盘上残留的冲突副本数(目录卡徽标)。
     pub conflict_count: usize,
-    /// 磁盘守卫拦下的原因(空 = 未拦截)。
+    /// 磁盘守卫拦下的原因(空 = 未拦截)。每次发布快照时按各连接状态重算。
     pub disk_blocked: Option<String>,
+    /// drift 哨兵的旋钮(构造时读一次,与 Node「建管线时读」同一口径)。
+    pub drift_sample_n: usize,
+    pub drift_interval_ms: i64,
+    /// 对端轮(检查 A)的节流状态。同一目录所有会话共用:两连接各记各的会把一次
+    /// 分叉按连接报两遍,而轮次归零等于抽样槽位永远不轮换。
+    pub drift_round: u64,
+    pub drift_last_at: i64,
+    /// 本地巡检(检查 B)的节流状态。
+    pub local_audit_round: u64,
+    pub local_audit_last_at: i64,
+    /// 上一轮报过的检出指纹:同一处不一致连续命中不重复入库(消失后再出现要重新
+    /// 入库,所以每轮整体替换)。
+    pub drift_reported: HashSet<String>,
+    /// 待写入同步历史的 drift 检出(由 [`Folder::drain_events`] 取走)。
+    pub drift_events: Vec<SyncEvent>,
     /// 已建立的连接。每条连接有自己的会话层实例,共享 `local_index` 与 `ledger`。
     /// 槽位与 `sinks` 一一对应;连接拆除后槽位置 `None`(索引不变,避免错位串线)。
     pub peers: Vec<Option<Peer>>,
@@ -97,7 +114,14 @@ impl Folder {
                 let paused = self.paused_files.clone();
                 Some(Rc::new(move |path: &str| paused.iter().any(|p| p == path)))
             },
-            check_disk_space: None,
+            check_disk_space: {
+                // 量盘走 cfg(unix) 的 statvfs;量不到就放行(守卫是防御性的,
+                // 不该反过来把同步卡死在一条读不出容量的路径上)。
+                let root = self.root.clone();
+                let check: crate::peer::SpaceCheck =
+                    Rc::new(move |needed| crate::diskguard::disk_allows(&root, needed));
+                Some(check)
+            },
             full_index_sent: Rc::clone(&self.full_index_sent),
         });
         // 复用已拆除的槽位,避免长跑进程里槽位无限增长
@@ -127,6 +151,8 @@ impl Folder {
 
     /// 取走各连接的运行期事件,并带回「(来源设备, 落地条目)」列表供中转。
     fn drain_events(&mut self, drain: &mut FolderDrain) -> Vec<(String, Vec<WireEntry>)> {
+        // drift 检出与普通同步记录同一条出口:装配层只认 `drain.events`。
+        drain.events.append(&mut self.drift_events);
         let mut batches = Vec::new();
         for peer in self.peers.iter_mut().flatten() {
             drain.events.append(&mut peer.drain_events());
@@ -304,7 +330,188 @@ impl Folder {
             self.broadcast(&sends);
         }
         self.baseline_pending = false;
+        // 扫描心跳兼两件事:①空间恢复后重放被磁盘守卫拦下的那轮索引;②drift 哨兵
+        // 的本地巡检(验「本机宣告 vs 本机盘」)。两者都必须在本轮扫描之后 —— 刚落地
+        // 的文件要先回读索引,拿旧宣告验新字节只会得到假 drift。
+        self.retry_disk_blocked();
+        self.maybe_run_local_audit();
         Ok(diff)
+    }
+
+    /* ---------------- 磁盘守卫 ---------------- */
+
+    /// 空间恢复后重放被拦下的那轮索引。
+    ///
+    /// 每轮扫描都试一次:量盘是廉价系统调用,而「空间什么时候空出来」没有事件可订阅。
+    /// 重放走的是与首次规划完全相同的路径(`on_peer_index`),守卫会再判一次 —— 这次
+    /// 判不过就重新挂回待重放态,不会半途开始收。
+    fn retry_disk_blocked(&mut self) {
+        for slot in 0..self.peers.len() {
+            let Some(peer) = self.peer(slot) else { continue };
+            if !peer.disk_blocked() {
+                continue;
+            }
+            let candidates = peer.retry_disk_blocked();
+            self.audit_declared(slot, candidates);
+        }
+    }
+
+    /* ---------------- drift 哨兵(ADR-0022) ---------------- */
+
+    /// 对端轮(检查 A:宣告 vs 宣告,零 IO)。
+    ///
+    /// 三道门:①旋钮关到 0;②这条会话此刻有传输在跑(`pending` 非空 = 本机正在收,
+    /// `serving` 非空 = 本机正在供块)。理由**不是**别跟传输抢盘(A 不读盘),而是
+    /// 在途期间两边的宣告各自都在动:这一刻拿到的对端索引可能比本机刚落地的内容旧,
+    /// 比出来的不等是时序假象而不是持久分叉,而误报是哨兵最贵的失败;③距**本目录**
+    /// 上次审计未到间隔 —— 状态挂在 Folder 上,所以这条闸门管整个目录,间隔到点后
+    /// 第一个交换索引的对端跑掉这一轮,其余对端整个窗口内被跳过。
+    fn audit_declared(&mut self, slot: usize, candidates: Vec<DriftPair>) {
+        if self.drift_sample_n == 0 {
+            return;
+        }
+        let Some(peer) = self.peer(slot) else { return };
+        let progress = peer.progress();
+        if progress.pending > 0 || progress.sending > 0 {
+            return;
+        }
+        let remote_device = peer.remote_device_id().to_string();
+        let now = crate::peer::wall_clock();
+        if now - self.drift_last_at < self.drift_interval_ms {
+            return;
+        }
+        self.drift_last_at = now;
+        self.drift_round += 1;
+        // 没有候选也照发报告:日志里的 sampled 计数就是「这一轮真跑了」的证据。
+        // 少了它,「一切干净」与「哨兵从没跑起来」在日志里长得一模一样。
+        let report = drift::run_declared_audit(
+            &candidates,
+            self.drift_sample_n,
+            self.drift_round,
+            &remote_device,
+        );
+        self.report_drift(report);
+    }
+
+    /// 本地巡检(检查 B:本机宣告 vs 本机盘),跟着扫描心跳跑。
+    ///
+    /// 与对端轮的分工按**数据来源**划:A 只在收到对端索引的那一刻拿得起候选集;
+    /// B 的输入全在本机索引里,不需要任何对端配合 —— 于是对端长期离线、目录安静到
+    /// 没有索引交换的盘,以及端到端加密的盲区设备,也能被验到。
+    ///
+    /// 目录里任一条会话在收 / 在供就不巡检:一是别跟传输抢盘(每槽一次定位读),
+    /// 二是刚落地的文件可能还没回读索引,拿旧宣告验新字节只会得到假 drift。
+    fn maybe_run_local_audit(&mut self) {
+        if self.drift_sample_n == 0 {
+            return;
+        }
+        // 先看间隔(绝大多数扫描到这里就返回,不必为每条会话算一遍进度)
+        let now = crate::peer::wall_clock();
+        if now - self.local_audit_last_at < self.drift_interval_ms {
+            return;
+        }
+        for peer in self.peers.iter_mut().flatten() {
+            let progress = peer.progress();
+            if progress.pending > 0 || progress.sending > 0 {
+                return;
+            }
+        }
+        self.local_audit_last_at = now;
+        self.local_audit_round += 1;
+        let stored: Vec<StoredEntry> = self.local_index.borrow().values().cloned().collect();
+        let candidates = drift::local_audit_candidates(&stored);
+        let samples =
+            drift::plan_local_samples(&candidates, self.drift_sample_n, self.local_audit_round);
+        let mut findings = Vec::new();
+        for sample in &samples {
+            if let Some(finding) = self.verify_sample(sample) {
+                findings.push(finding);
+            }
+        }
+        let mut summary = drift::AuditSummary {
+            candidates: candidates.len(),
+            sampled: samples.len(),
+            ..Default::default()
+        };
+        for finding in &findings {
+            match finding.kind {
+                DriftKind::Disk => summary.disk += 1,
+                DriftKind::Unreadable => summary.unreadable += 1,
+                DriftKind::Declared => {}
+            }
+        }
+        self.report_drift(DriftReport {
+            peer: "local".to_string(),
+            round: self.local_audit_round,
+            summary,
+            findings,
+        });
+    }
+
+    /// 验一条样本:路径解析 → 盘上尺寸/mtime 与索引是否还对得上 → 定位读一块 → 比哈希。
+    ///
+    /// 返回 `None` = 一致;读不出来一律归 `Unreadable`,**不是**漂移(刚改完、正被
+    /// 移走的文件是常态)。
+    fn verify_sample(&self, sample: &SlotSample) -> Option<DriftFinding> {
+        let unreadable = |detail: &str| {
+            Some(DriftFinding {
+                kind: DriftKind::Unreadable,
+                path: sample.entry.path.clone(),
+                slot: sample.slot as i64,
+                detail: detail.to_string(),
+            })
+        };
+        let abs = match resolve_share_path(&self.root, &sample.entry.path, false) {
+            Ok(path) => path,
+            Err(_) => return unreadable("unsafe path"),
+        };
+        let Ok(meta) = std::fs::metadata(&abs) else {
+            return unreadable("file absent");
+        };
+        let Some(mtime) = crate::executor::file_mtime_ms(&abs) else {
+            return unreadable("file absent");
+        };
+        // 本机正在改这份文件:索引还没跟上,盘上字节与旧宣告不符是**预期**,不是漂移。
+        // 判据与扫描器的免哈希快速路径同源(`StoredEntry::is_unchanged`)—— 它自己
+        // 都不信这种条目的块哈希,哨兵再拿它当基准去验盘,就是拿一张已知过期的收据对账。
+        if !sample.entry.is_unchanged(meta.len(), mtime) {
+            return unreadable("index stale (edited locally since scan)");
+        }
+        let bytes = read_slot_at(&abs, sample.offset, sample.length);
+        drift::judge_slot(sample, bytes.as_deref())
+    }
+
+    /// 一轮审计的去向:计数行落日志,**真实检出**另落同步历史。
+    ///
+    /// 计数行无条件打(哪怕 `sampled = 0`):没有它,「这一片舰队内容一致」与「哨兵
+    /// 根本没跑起来」在日志里是同一副样子。检出明细按去重规则只报新出现的 ——
+    /// 同一处不一致连续命中不重复入库,否则一天几十条把时间线填满。
+    fn report_drift(&mut self, report: DriftReport) {
+        let fresh = drift::new_drift_findings(&self.drift_reported, &report.findings);
+        self.drift_reported = drift::drift_fingerprints(&report.findings);
+        let summary = &report.summary;
+        tracing::info!(
+            folder = %self.id,
+            peer = %report.peer,
+            round = report.round,
+            candidates = summary.candidates,
+            sampled = summary.sampled,
+            declared = summary.declared,
+            disk = summary.disk,
+            unreadable = summary.unreadable,
+            "audit"
+        );
+        for finding in &fresh {
+            tracing::warn!(
+                folder = %self.id,
+                path = %finding.path,
+                slot = finding.slot,
+                detail = %finding.detail,
+                "漂移检出"
+            );
+            self.drift_events
+                .push(SyncEvent::drift(finding, report.peer.clone()));
+        }
     }
 
     /// 本机改动外推到所有连接。
@@ -583,7 +790,13 @@ impl SessionActor {
                 mode,
                 relayed,
             } => {
-                self.with_peer(&folder, peer, |p| p.on_peer_index(entries, mode, relayed));
+                // 返回值是 drift 哨兵 A 侧的候选集(见 Peer::on_peer_index):门控与
+                // 抽样归目录层,因为节流状态按目录共享,不是每条连接一份。
+                let candidates =
+                    self.with_peer_ret(&folder, peer, |p| p.on_peer_index(entries, mode, relayed));
+                if let (Some(state), Some(candidates)) = (self.folder_mut(&folder), candidates) {
+                    state.audit_declared(peer, candidates);
+                }
             }
             Cmd::PeerBlockRequest {
                 folder,
@@ -713,6 +926,20 @@ impl SessionActor {
         }
     }
 
+    /// 同 [`Self::with_peer`],但把会话层方法的返回值带出来。
+    ///
+    /// 目录不存在 / 槽位为空都返回 `None` —— 与「调用了但没结论」区分开要靠调用方
+    /// 自己判断,这里不做兜底值。
+    fn with_peer_ret<T>(
+        &mut self,
+        folder: &str,
+        peer: usize,
+        f: impl FnOnce(&mut Peer) -> T,
+    ) -> Option<T> {
+        let state = self.folder_mut(folder)?;
+        state.peer(peer).map(f)
+    }
+
     /// 扫一轮。`only` 为 `Some` 时只扫指定目录(watcher 触发的单目录重扫)。
     ///
     /// 重入闸与现状一致:所有命令在本线程串行处理,同一时刻至多一轮扫描;排队的
@@ -822,6 +1049,7 @@ impl SessionActor {
                 Some(spec.versions_dir),
                 spec.versions_per_path,
             ));
+            let knobs = drift::read_drift_knobs();
             let folder = Folder {
                 id: spec.id,
                 root: spec.root,
@@ -838,6 +1066,14 @@ impl SessionActor {
                 baseline_pending: spec.baseline_pending,
                 conflict_count: 0,
                 disk_blocked: None,
+                drift_sample_n: knobs.sample_n,
+                drift_interval_ms: knobs.interval_ms,
+                drift_round: 0,
+                drift_last_at: 0,
+                local_audit_round: 0,
+                local_audit_last_at: 0,
+                drift_reported: HashSet::new(),
+                drift_events: Vec::new(),
                 peers: Vec::new(),
                 sinks: Vec::new(),
                 full_index_sent: Rc::new(std::cell::RefCell::new(HashMap::new())),
@@ -874,6 +1110,14 @@ impl SessionActor {
             let counts = folder.counts().unwrap_or_default();
             total_entries += counts.entries;
             total_tombstones += counts.tombstones;
+            // 守卫是**每条连接**各自挂的(拦下的是那条连接这一轮索引);目录级只看
+            // 有没有任一条在拦。理由文案进 `/api/status` 的 folderErrors。
+            folder.disk_blocked = folder
+                .peers
+                .iter()
+                .flatten()
+                .any(Peer::disk_blocked)
+                .then(|| "磁盘空间不足，接收已暂停".to_string());
             folders.push(FolderStatus {
                 id: folder.id.clone(),
                 path: folder.root.display().to_string(),
@@ -1008,6 +1252,7 @@ pub fn build_folder(
         Some(data_dir.join("versions").join(&id)),
         None,
     ));
+    let knobs = drift::read_drift_knobs();
     Ok(Folder {
         id,
         root,
@@ -1024,10 +1269,43 @@ pub fn build_folder(
         baseline_pending: false,
         conflict_count: 0,
         disk_blocked: None,
+        drift_sample_n: knobs.sample_n,
+        drift_interval_ms: knobs.interval_ms,
+        drift_round: 0,
+        drift_last_at: 0,
+        local_audit_round: 0,
+        local_audit_last_at: 0,
+        drift_reported: HashSet::new(),
+        drift_events: Vec::new(),
         peers: Vec::new(),
         sinks: Vec::new(),
         full_index_sent: Rc::new(std::cell::RefCell::new(HashMap::new())),
     })
+}
+
+/// 定位读一段字节,读不满也返回实际读到的部分(`None` = 打不开 / 读失败)。
+///
+/// 与 `executor` 的 `read_at_fully` 差别就在「读不满」上:这里要照哈希 ——
+/// 「盘上比索引说的少」正是索引在撒谎的一种(见 [`crate::drift::judge_slot`])。
+fn read_slot_at(path: &Path, offset: u64, length: usize) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    if length == 0 {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = vec![0u8; length];
+    let mut filled = 0usize;
+    while filled < length {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => return None,
+        }
+    }
+    buf.truncate(filled);
+    Some(buf)
 }
 
 /// 条目 → 相对路径的规范化(供上层比对用)。
@@ -1407,5 +1685,170 @@ mod tests {
         let db_rows = folder.index.list_entries().unwrap();
         assert!(db_rows.iter().all(|e| e.path != "tmp/live.o"));
         assert!(db_rows.iter().all(|e| e.path != ".git/x" && e.path != ".git/y"));
+    }
+
+    /* ---------------- 磁盘守卫 ---------------- */
+
+    /// 取走一条接收端里的全部块请求(顺带清空,后续断言只看新帧)。
+    fn count_block_requests(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<Outbound>,
+    ) -> usize {
+        let mut count = 0;
+        while let Ok(frame) = rx.try_recv() {
+            if matches!(frame, Outbound::BlockRequest(_)) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn disk_guard_blocks_absurd_incoming_index_without_requesting_blocks() {
+        // 净需远超可用空间时必须整轮跳过接收:宁可推迟,也不要写到一半失败。
+        // 1 PiB 是「盘肯定放不下」的确定性取值,不必读真实容量。
+        let (_dir, mut folder, mut rxs) = folder_with_peers("disk-guard", false);
+        let mut huge = empty_file_entry();
+        huge.size = 1u64 << 50;
+        huge.blocks = vec![syncx_core::blockstore::hash_block(b"x")];
+        folder.peer(0).unwrap().on_peer_index(
+            vec![huge],
+            crate::peer::IndexMode::Delta,
+            false,
+        );
+        folder.flush_outbound();
+
+        assert!(
+            folder.peer(0).unwrap().disk_blocked(),
+            "净需超过可用空间 + 水位时必须拦下"
+        );
+        assert_eq!(
+            count_block_requests(&mut rxs[0]),
+            0,
+            "被拦下的一轮不得请求任何块"
+        );
+        let mut drain = FolderDrain::default();
+        let batches = folder.drain_events(&mut drain);
+        assert!(batches.is_empty(), "没有落地就没有中转");
+    }
+
+    #[test]
+    fn disk_guard_lets_smaller_index_through_after_blocked_round() {
+        // 对端把体积改小(或盘变大)后,下一轮必须放行并真的开始收。
+        let (_dir, mut folder, mut rxs) = folder_with_peers("disk-recover", false);
+        let mut huge = empty_file_entry();
+        huge.size = 1u64 << 50;
+        huge.blocks = vec![syncx_core::blockstore::hash_block(b"x")];
+        folder.peer(0).unwrap().on_peer_index(
+            vec![huge],
+            crate::peer::IndexMode::Delta,
+            false,
+        );
+        folder.flush_outbound();
+        assert!(folder.peer(0).unwrap().disk_blocked());
+        assert_eq!(count_block_requests(&mut rxs[0]), 0);
+
+        let mut small = empty_file_entry();
+        small.size = 4;
+        small.blocks = vec![syncx_core::blockstore::hash_block(b"abcd")];
+        folder.peer(0).unwrap().on_peer_index(
+            vec![small],
+            crate::peer::IndexMode::Delta,
+            false,
+        );
+        folder.flush_outbound();
+        assert!(
+            !folder.peer(0).unwrap().disk_blocked(),
+            "体积回落后必须放行"
+        );
+        assert!(
+            count_block_requests(&mut rxs[0]) > 0,
+            "放行后应开始请求块"
+        );
+    }
+
+    /* ---------------- drift 哨兵 ---------------- */
+
+    #[test]
+    fn declared_audit_reports_same_version_with_different_content() {
+        // 版本向量相等而块哈希不同 —— 这正是「静默分叉」的形状:规划判 Equal,
+        // 没有任何动作,不落盘也不记历史,只有哨兵能看见。
+        let (_dir, mut folder, _rxs) = folder_with_peers("drift-declared", false);
+        let mut local = empty_file_entry();
+        local.size = 3;
+        local.blocks = vec![syncx_core::blockstore::hash_block(b"abc")];
+        folder.local_index.borrow_mut().insert(
+            "a.txt".to_string(),
+            StoredEntry::new(local.to_entry(), Some(1_700_000_000_000), false),
+        );
+
+        let mut remote = empty_file_entry();
+        remote.size = 3;
+        remote.blocks = vec![syncx_core::blockstore::hash_block(b"xyz")];
+        let candidates = folder.peer(0).unwrap().on_peer_index(
+            vec![remote],
+            crate::peer::IndexMode::Delta,
+            false,
+        );
+        assert_eq!(candidates.len(), 1, "同版本同路径应进入候选");
+        folder.audit_declared(0, candidates);
+
+        let drift: Vec<&SyncEvent> = folder
+            .drift_events
+            .iter()
+            .filter(|e| e.action == crate::peer::SyncAction::Drift)
+            .collect();
+        assert_eq!(drift.len(), 1, "同版本不同内容必须检出");
+        assert_eq!(drift[0].kind, Some("declared"));
+        assert_eq!(drift[0].slot, Some(0));
+        assert_eq!(drift[0].path, "a.txt");
+        assert_eq!(drift[0].direction, "remote");
+    }
+
+    #[test]
+    fn local_audit_reports_tampered_bytes_as_disk_drift() {
+        use std::time::{Duration, SystemTime};
+
+        let dir = TempDir::new("drift-local");
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), b"good").unwrap();
+        let mut folder =
+            build_folder("f1", &root, dir.path(), IgnoreRuleset::from_lines(&[])).unwrap();
+        folder.scan("dev-local", &[]).unwrap();
+        assert!(folder.drift_events.is_empty(), "内容一致时不该有检出");
+
+        let mtime = folder
+            .local_index
+            .borrow()
+            .get("a.txt")
+            .and_then(|e| e.mtime)
+            .expect("扫描应记下 mtime");
+        // 原地篡改:同尺寸,并把 mtime 恢复成索引里的值 —— 否则 `is_unchanged` 判
+        // stale,只会得到 unreadable(那是「索引过期」,不是漂移)。
+        std::fs::write(root.join("a.txt"), b"evil").unwrap();
+        {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(root.join("a.txt"))
+                .unwrap();
+            file.set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(SystemTime::UNIX_EPOCH + Duration::from_millis(mtime as u64)),
+            )
+            .unwrap();
+        }
+
+        folder.local_audit_last_at = 0; // 本轮不被间隔挡住
+        folder.maybe_run_local_audit();
+        let disk: Vec<&SyncEvent> = folder
+            .drift_events
+            .iter()
+            .filter(|e| e.kind == Some("disk"))
+            .collect();
+        assert_eq!(disk.len(), 1, "索引宣告的字节与盘上不符,必须检出");
+        assert_eq!(disk[0].path, "a.txt");
+        // 本地巡检没有对端:方向是 local,也不带 deviceId
+        assert_eq!(disk[0].direction, "local");
+        assert!(disk[0].device_id.is_empty());
     }
 }

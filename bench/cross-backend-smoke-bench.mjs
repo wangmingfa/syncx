@@ -268,18 +268,17 @@ const run = async () => {
   if (!pageA || !pageB) throw new Error('两侧 /history 页渲染失败');
   log('判据 6 通过:同步记录页服务端渲染正常');
 
-  // 判据 7:drift 哨兵在活体进程里跑起来了(ADR-0022)。只对**有这道检查**的后端
-  // 断言 —— MoonBit 的本地巡检挂在扫描心跳尾,首扫必然跑一轮,所以日志里必有
-  // `audit folder=... peer=local`;Rust 目前两道都还没有,不对它断言。
-  const driftOk = (backend, dir) => {
-    if (backend !== 'moonbit') return true;
+  // 判据 7:drift 哨兵在活体进程里跑起来了(ADR-0022)。三端的本地巡检都挂在扫描
+  // 心跳尾,首扫必然跑一轮,所以日志里必有 `audit folder=... peer=local`(三端日志
+  // 格式同一套,便于同一个 grep 读两种后端)。
+  const driftOk = (_backend, dir) => {
     const file = join(dir, 'daemon.log');
     if (!existsSync(file)) return false;
     const text = readFileSync(file, 'utf8');
     return text.includes('audit folder=') && text.includes('peer=local');
   };
   if (!driftOk(backendA, dirA) || !driftOk(backendB, dirB)) {
-    throw new Error('MoonBit 侧的 drift 审计没有跑(日志里没有 audit 行)');
+    throw new Error('drift 审计没有跑(日志里没有 audit 行)');
   }
   log('判据 7 通过:drift 哨兵在活体进程里跑过(本地巡检)');
   log(`全部通过:${pairName}`);

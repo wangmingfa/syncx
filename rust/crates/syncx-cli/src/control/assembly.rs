@@ -52,7 +52,10 @@ use syncx_daemon::watcher::{
 use syncx_net::wire::ControlMessage;
 use syncx_net::{connect_peer, start_discovery, start_peer_server, DeviceIdentity, Discovery};
 
-use super::{compare, composed_ignore_lines, git_sync, offers, selfheal, RuntimeOps};
+use super::{
+    compare, composed_ignore_lines, git_sync, offers, selfheal, DriftEvidence, RuntimeOps,
+    SyncRecord,
+};
 use crate::args;
 use crate::terminal::TerminalHub;
 use crate::update;
@@ -1151,7 +1154,7 @@ fn scan_interval() -> Duration {
         .unwrap_or(Duration::from_millis(DEFAULT_SCAN_INTERVAL_MS))
 }
 
-/// 同步事件的动作名。历史库与前端筛选都认这四个词。
+/// 同步事件的动作名。历史库与前端筛选都认这五个词。
 fn action_name(action: syncx_daemon::peer::SyncAction) -> &'static str {
     use syncx_daemon::peer::SyncAction;
     match action {
@@ -1159,6 +1162,7 @@ fn action_name(action: syncx_daemon::peer::SyncAction) -> &'static str {
         SyncAction::Update => "update",
         SyncAction::Delete => "delete",
         SyncAction::Conflict => "conflict",
+        SyncAction::Drift => "drift",
     }
 }
 
@@ -1333,11 +1337,21 @@ fn spawn_drain_loop(ops: Arc<RuntimeOps>) {
                 for event in &drain.events {
                     ops.record_event(
                         &drain.folder,
-                        &event.path,
-                        action_name(event.action),
-                        event.direction,
-                        Some(&event.device_id),
-                        event.duration_ms,
+                        SyncRecord {
+                            path: &event.path,
+                            action: action_name(event.action),
+                            direction: event.direction,
+                            // 本地巡检没有对端:与 Node 一样不带 deviceId
+                            device_id: (!event.device_id.is_empty())
+                                .then_some(event.device_id.as_str()),
+                            duration_ms: event.duration_ms,
+                            // 只有漂移检出带证据;三者齐备才落库,缺一个就退回普通记录
+                            drift: event.kind.zip(event.slot).map(|(kind, slot)| DriftEvidence {
+                                kind,
+                                slot,
+                                detail: event.detail.as_deref().unwrap_or(""),
+                            }),
+                        },
                     );
                 }
                 if !drain.hard_ignored.is_empty() {

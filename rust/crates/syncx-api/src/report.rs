@@ -200,6 +200,7 @@ mod tests {
             direction: direction.into(),
             device_id: device.map(|id| id.to_string()),
             duration_ms: None,
+            ..Default::default()
         }
     }
 

@@ -20,12 +20,14 @@ pub const ACTION_ADD: &str = "add";
 pub const ACTION_UPDATE: &str = "update";
 pub const ACTION_DELETE: &str = "delete";
 pub const ACTION_CONFLICT: &str = "conflict";
+/// drift 哨兵的检出。与另四个动作同一条落盘通道,但**不进周报趋势**。
+pub const ACTION_DRIFT: &str = "drift";
 
 pub const DIRECTION_LOCAL: &str = "local";
 pub const DIRECTION_REMOTE: &str = "remote";
 
 /// 一条同步记录:某目录内某文件的某次变更。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct SyncEvent {
     pub ts: i64,
     #[serde(rename = "folderId")]
@@ -41,6 +43,16 @@ pub struct SyncEvent {
     /// 否则本次改动之前写入的全部历史都会显示成「小于 1 秒」。
     #[serde(rename = "durationMs", default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<i64>,
+    /// drift 检出的类别(`declared` / `disk`);仅 `action = "drift"` 时有值。
+    /// 与 Node `src/history.ts` 的字段名逐字对齐 —— 这是三端共享的落盘格式。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// drift 检出的块槽位;仅 `action = "drift"` 时有值。`-1` = 整体性不符。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<i64>,
+    /// drift 检出的指纹对比证据;仅 `action = "drift"` 时有值。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// 查询筛选条件。缺省字段 = 该维度不筛。
@@ -315,7 +327,34 @@ mod tests {
             direction: direction.to_string(),
             device_id: (direction == DIRECTION_REMOTE).then(|| "dev-1".to_string()),
             duration_ms: None,
+            ..Default::default()
         }
+    }
+
+    /// 三端共享落盘格式:drift 的三件证据必须用 Node 的键名,且旧记录(没有这三个键)
+    /// 仍要能读回来 —— 否则换后端之后时间线整段消失。
+    #[test]
+    fn drift_fields_serialize_with_node_names_and_old_rows_still_parse() {
+        let drift = SyncEvent {
+            action: ACTION_DRIFT.to_string(),
+            kind: Some("disk".to_string()),
+            slot: Some(3),
+            detail: Some("slot[3] declared ab… != on disk cd…".to_string()),
+            ..event("f", "a.txt", 1_793_000_000_000, DIRECTION_REMOTE)
+        };
+        let line = serde_json::to_string(&drift).unwrap();
+        assert!(line.contains("\"action\":\"drift\""));
+        assert!(line.contains("\"kind\":\"disk\""));
+        assert!(line.contains("\"slot\":3"));
+        assert!(line.contains("\"detail\":\"slot[3]"));
+        // 没有证据的普通记录不得凭空多出这三个键
+        let plain = serde_json::to_string(&event("f", "a.txt", 1, DIRECTION_LOCAL)).unwrap();
+        assert!(!plain.contains("kind") && !plain.contains("detail"));
+
+        // 本次改动之前写入的行
+        let old = r#"{"ts":1,"folderId":"f","path":"a.txt","action":"add","direction":"local"}"#;
+        let back: SyncEvent = serde_json::from_str(old).unwrap();
+        assert!(back.kind.is_none() && back.slot.is_none() && back.detail.is_none());
     }
 
     #[test]

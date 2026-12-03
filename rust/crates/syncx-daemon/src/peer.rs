@@ -134,7 +134,7 @@ pub struct TransferFile {
 }
 
 /// 一次同步变更(由上层写入历史库)。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct SyncEvent {
     pub path: String,
     /// `"remote"` / `"local"`。
@@ -142,14 +142,63 @@ pub struct SyncEvent {
     pub action: SyncAction,
     pub device_id: String,
     pub duration_ms: Option<i64>,
+    /// drift 检出的类别(`declared` / `disk`);仅 `action == Drift` 时有值。
+    /// `unreadable` 不记历史 —— 刚改完、正被移走的文件是常态。
+    pub kind: Option<&'static str>,
+    /// drift 检出的块槽位;仅 `action == Drift` 时有值。`-1` = 整体性不符。
+    pub slot: Option<i64>,
+    /// drift 检出的指纹对比证据;仅 `action == Drift` 时有值。
+    pub detail: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl SyncEvent {
+    /// 一条普通同步记录(六个字段里 drift 那三个留空)。
+    pub fn sync(
+        path: impl Into<String>,
+        direction: &'static str,
+        action: SyncAction,
+        device_id: impl Into<String>,
+        duration_ms: Option<i64>,
+    ) -> Self {
+        Self {
+            path: path.into(),
+            direction,
+            action,
+            device_id: device_id.into(),
+            duration_ms,
+            ..Default::default()
+        }
+    }
+
+    /// 一条 drift 检出。`source` 是对端设备 id;本地巡检传 `"local"`。
+    ///
+    /// 与 Node 的 `direction: peer ? 'remote' : 'local'` 同口径:本地巡检没有对端,
+    /// 落库时也不带 `deviceId`(空串由装配层转成 `None`)。
+    pub fn drift(finding: &crate::drift::DriftFinding, source: impl Into<String>) -> Self {
+        let source = source.into();
+        let local = source == "local";
+        Self {
+            path: finding.path.clone(),
+            direction: if local { "local" } else { "remote" },
+            action: SyncAction::Drift,
+            device_id: if local { String::new() } else { source },
+            duration_ms: None,
+            kind: Some(finding.kind.as_str()),
+            slot: Some(finding.slot),
+            detail: Some(finding.detail.clone()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SyncAction {
+    #[default]
     Add,
     Update,
     Delete,
     Conflict,
+    /// drift 哨兵的检出:只报不修,内容可能需要人工介入。
+    Drift,
 }
 
 /// 接收认领台账里的一条记录(同一共享目录的所有 peer 共享)。
@@ -415,7 +464,17 @@ impl Peer {
     /* ---------------- 索引 ---------------- */
 
     /// 收到对端索引。**这是整个会话层的主入口**。
-    pub fn on_peer_index(&mut self, entries: Vec<WireEntry>, mode: IndexMode, relayed: bool) {
+    ///
+    /// 返回值是 drift 哨兵 A 侧的候选集(本轮「版本相等」的条目对)。候选**只能在
+    /// 这一刻**拿起来:本机不持久化每个对端的索引,离开这轮消息就没有「对端宣告」
+    /// 可比了。门控(间隔 / 在途传输)与抽样归 actor,因为那份状态要按目录共享 ——
+    /// 同一设备的两条连接各挂一份 `Peer`,各记各的会把一次分叉按连接报两遍。
+    pub fn on_peer_index(
+        &mut self,
+        entries: Vec<WireEntry>,
+        mode: IndexMode,
+        relayed: bool,
+    ) -> Vec<crate::drift::DriftPair> {
         let full = mode == IndexMode::Full;
         // 中转闸门(ADR-0014):full 交换后整网已收敛,再转发只会制造重复帧;
         // 只收设备不外推任何索引帧 —— 中转也是外推。
@@ -566,6 +625,8 @@ impl Peer {
                                     action: SyncAction::Delete,
                                     device_id: self.deps.remote_device_id.clone(),
                                     duration_ms: None,
+                                
+                                    ..Default::default()
                                 });
                                 // 应用对端墓碑也要纳入中转(ADR-0014):否则 hub 应用删除后,
                                 // 兄弟端在增量通道上永远学不到这条墓碑。
@@ -605,6 +666,8 @@ impl Peer {
                             },
                             device_id: self.deps.remote_device_id.clone(),
                             duration_ms: None,
+                        
+                            ..Default::default()
                         });
                         self.release_claim(&path);
                         continue;
@@ -678,6 +741,8 @@ impl Peer {
                             action: SyncAction::Conflict,
                             device_id: self.deps.remote_device_id.clone(),
                             duration_ms: None,
+                        
+                            ..Default::default()
                         });
                         self.release_claim(&path);
                         continue;
@@ -737,6 +802,8 @@ impl Peer {
                                             action: SyncAction::Conflict,
                                             device_id: self.deps.remote_device_id.clone(),
                                             duration_ms: None,
+                                        
+                                            ..Default::default()
                                         });
                                         self.release_claim(&path);
                                         handled = true;
@@ -810,6 +877,11 @@ impl Peer {
         }
 
         self.inbound_settled = true;
+
+        // 哨兵 A 的候选集:只挑「版本相等」的条目对(尚未收敛的不算漂移,它们
+        // 下一轮会自然收敛或走冲突副本 —— 把在途变更当漂移报是假警报)。
+        let local = self.deps.local_index.borrow();
+        crate::drift::equal_pairs(&remote, &local)
     }
 
     /* ---------------- 供块 ---------------- */
@@ -1006,6 +1078,8 @@ impl Peer {
                                     action: SyncAction::Conflict,
                                     device_id: self.deps.remote_device_id.clone(),
                                     duration_ms: Some(self.now() - item.started_at),
+                                
+                                    ..Default::default()
                                 });
                                 Ok(())
                             }
@@ -1056,6 +1130,8 @@ impl Peer {
                             },
                             device_id: self.deps.remote_device_id.clone(),
                             duration_ms: Some(self.now() - item.started_at),
+                        
+                            ..Default::default()
                         });
                         Ok(())
                     }
@@ -1425,15 +1501,20 @@ impl Peer {
     /* ---------------- 主动动作 ---------------- */
 
     /// 磁盘守卫放行后重放被拦下的那轮索引。
-    pub fn retry_disk_blocked(&mut self) {
+    pub fn retry_disk_blocked(&mut self) -> Vec<crate::drift::DriftPair> {
         let Some((entries, mode, relayed)) = self.disk_blocked.take() else {
-            return;
+            return Vec::new();
         };
         let wire: Vec<WireEntry> = entries
             .iter()
             .map(|e| WireEntry::from_entry(&e.core(), e.mtime.unwrap_or(0)))
             .collect();
-        self.on_peer_index(wire, mode, relayed);
+        self.on_peer_index(wire, mode, relayed)
+    }
+
+    /// 这条连接是否因磁盘空间不足暂停了接收(状态快照用)。
+    pub fn disk_blocked(&self) -> bool {
+        self.disk_blocked.is_some()
     }
 
     /// 「优先同步」:用户点名某在传文件插队。

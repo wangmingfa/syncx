@@ -371,18 +371,18 @@ syncx 的同步主体有三个**完整实现**(不是子集、不是实验通道
 | 同步记录 `/api/history`(含漂移审计入口) | ✅ | ✅ | ✅ |
 | 同步周报 `/api/report/weekly` | ✅ | ✅ | ✅ |
 | 同步记录页 `/history`(服务端渲染,无 JS 可用) | ✅ | ✅ | ✅ |
-| drift 哨兵(ADR-0022,检出落同步历史) | ✅ | ❌ | ✅(对端轮 + 本地巡检两道都在) |
+| drift 哨兵(ADR-0022,检出落同步历史) | ✅ | ✅ | ✅ |
 | 直发(设备间发文本 / 文件,ADR-0028) | ✅ | ✅ | ✅(打包除外) |
 | 中继转发(ADR-0014 relay) | ✅ | ✅ | ✅(落地后转发,链路串行) |
-| 磁盘空间守卫(同步接收) | ✅ | ❌(只有直发收件有守卫) | ✅ |
+| 磁盘空间守卫(同步接收) | ✅ | ✅ | ✅ |
 | 接收单飞认领台账(同路径同版本只落一份) | ✅ | ✅ | ✅(跨对端去重;同设备仍至多一条会话) |
 | `syncx.pid` 单实例互斥 / 信号优雅退出 | ✅ | ✅ | ✅ |
 
 单实例互斥三端判定口径一致(pid 存活才算占用),差异只在**拦在哪一步**:MoonBit 在打开索引库前抢占式预检,Node/Rust 仍由控制端口 bind 失败报出占用者。
 
-磁盘守卫的差异同样在「露出多少」:MoonBit 的判定与重放已对齐 Node(`daemon/diskguard.mbt` + 扫描心跳复检),但目录卡错误横幅走的是 `folderErrors`,那条通道尚未接入 —— 拦下时只记日志,并在 `/api/status` 的目录项上带 `diskBlocked: true`。Rust 的 `check_disk_space` 钩子与 `disk_blocked` 状态字段都在,只是装配时恒为 `None`,同步接收这条路上没有判定(直发收件另有独立的量盘)。
+磁盘守卫的差异在「露出多少」与「量不量得到盘」:MoonBit 的判定与重放已对齐 Node(`daemon/diskguard.mbt` + 扫描心跳复检),但目录卡错误横幅走的是 `folderErrors`,那条通道尚未接入 —— 拦下时只记日志,并在 `/api/status` 的目录项上带 `diskBlocked: true`。Rust 的判定与重放已接(`daemon/diskguard.rs` + 每轮扫描尾重放,拦下时按 `folderErrors` 的 `disk-blocked` 出横幅),但量盘走 `statvfs`,**Windows 目标上读不出容量 → 放行**(与没有这道守卫等价)。
 
-drift 哨兵同理:MoonBit 的两道检查都接了(`daemon/drift.mbt`),**A 宣告 vs 宣告**挂在每轮对端索引末尾(零 IO,有传输在跑就跳过)、**B 宣告 vs 磁盘**挂在扫描心跳末尾(每槽一次定位读 + 一次 sha256),检出按 `kind|path|slot|detail` 指纹去重后落同步历史的 `drift` 动作。Rust 侧目前完全没有这道检查(既没有抽样,也不写 `drift` 历史)。
+drift 哨兵三端同构:两道检查分开挂 —— **A 宣告 vs 宣告**挂在每轮对端索引末尾(零 IO,有传输在跑就跳过)、**B 宣告 vs 磁盘**挂在扫描心跳末尾(每槽一次定位读 + 一次 sha256),检出按 `kind|path|slot|detail` 指纹去重后落同步历史的 `drift` 动作。Rust 在 `daemon/drift.rs`(纯判定)+ `actor.rs`(两道门控与读盘),与 Node/MoonBit 同一套旋钮(`SYNCX_DRIFT_SAMPLE_N` / `SYNCX_DRIFT_INTERVAL_MS`,0 = 关)。
 
 ❌ 的项在 Web UI 上不会给出「点了没反应」的假象:直发入口按 `/api/status` 的 `direct` 字段是否存在决定显隐(该后端不声明能力就不渲染),打包勾选项按 `direct.zip` 决定;其余是后台行为,`/api/status` 缺字段时前端各块直接不渲染。计划表见 [ROADMAP](ROADMAP.md)。
 
