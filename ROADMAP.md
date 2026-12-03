@@ -61,8 +61,11 @@
       + 三条路由(`GET /api/folders/history`、`GET /api/history`、`POST /api/folders/history/clear`)。
       记录点在扫描(本地 add/update/delete,索引库为空的首扫不算)与对端落地/删除/冲突
       (带设备 id 与传输耗时)。真机侧由 `bench/cross-backend-smoke-bench.mjs` 判据 4 复验。
-- [ ] **同步周报 `/api/report/weekly`**(仅 MoonBit 缺):数据已就位,聚合口径照
-      `rust/crates/syncx-api/src/report.rs` 的 `aggregate`(7 个自然日、零活动目录也列、截断判定)。
+- [x] **同步周报 `/api/report/weekly`**(2026-12-03 补齐 MoonBit):聚合口径照
+      `rust/crates/syncx-api/src/report.rs` 的 `aggregate` —— 7 个自然日按**本地时区**切日、
+      零活动目录也列、截断判定看目录最早记录是否贴到窗口首日、`drift` 不进趋势。
+      实现在 `moonbit/daemon/report.mbt`(纯聚合 + 采集)与 `moonbit/api/report.mbt`(路由),
+      时区在前者解析(api 包刻意不带时区依赖);固定时区(+08:00 vs UTC)的切日边界有单测钉住。
 
 ## 中期(特色差异化)
 

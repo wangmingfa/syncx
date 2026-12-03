@@ -147,6 +147,8 @@ pub async fn handle_upload_inspect(ApiOptions, @mocket.MocketEvent) -> &@mocket.
 
 pub async fn handle_upload_swap(ApiOptions, @mocket.MocketEvent) -> &@mocket.Responder
 
+pub async fn handle_weekly_report(ApiOptions, @mocket.MocketEvent) -> &@mocket.Responder
+
 pub fn health_json() -> @json.Json
 
 pub fn image_mime_of(String) -> String?

@@ -59,6 +59,8 @@ pub const PARTIAL_TTL_MS : Int64 = 604800000
 
 pub const POLL_TICK_MS : Int32 = 500
 
+pub const REPORT_WINDOW_DAYS : Int32 = 7
+
 pub const SEND_WINDOW_BYTES : Int32 = 67108864
 
 pub const SERVE_LEASE_MS : Int64 = 15_000
@@ -76,6 +78,8 @@ pub async fn auto_commit_if_dirty(String, String) -> AutoCommitResult
 pub fn base36(Int64) -> String
 
 pub async fn blocks_match_on_disk(String, Array[String]) -> Bool
+
+pub async fn collect_weekly_report(String, Array[(String, String)], Int64, Int32) -> @json.Json
 
 pub fn compose_mirror_commit_message(String, Array[String], strip? : Bool) -> String
 
@@ -173,6 +177,10 @@ pub async fn remove_index_lock(String) -> IndexLockRemoveResult
 
 pub async fn remove_partial(String) -> Unit
 
+pub fn report_day_key(Int64, @time.Zone) -> String
+
+pub fn report_zone() -> @time.Zone
+
 pub async fn resolve_share_path(String, String, Bool) -> String raise ExecutorError
 
 pub async fn rewrite_commit_messages(String, String) -> GitRewriteResult
@@ -202,6 +210,8 @@ pub fn truncate_git_subject(String, max? : Int32) -> String
 pub async fn uncommitted_change_count(String) -> Int32?
 
 pub fn version_original_path(String) -> String
+
+pub fn weekly_report(Array[(String, String, Array[HistoryRecord])], Int64, @time.Zone) -> @json.Json
 
 pub async fn work_tree_content_aligned(String, String, Entry?) -> Bool
 

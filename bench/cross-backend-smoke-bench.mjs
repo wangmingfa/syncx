@@ -10,7 +10,9 @@
  *  3. A 经 /api/direct/text 发一段带唯一标记的文本,B 的收件箱在时限内出现它 ——
  *     验直发控制消息、确认回执与收件箱落盘都跨后端可用;
  *  4. 两侧 /api/folders/history 都能查到「对端推来的那个文件」(direction=remote
- *     且 deviceId 指向对端)—— 验同步历史的写入、落盘路径与查询接口三端同源。
+ *     且 deviceId 指向对端)—— 验同步历史的写入、落盘路径与查询接口三端同源;
+ *  5. 两侧 /api/report/weekly 都回得出一份「days 恒 7 格、逐日之和等于总数」的
+ *     周报 —— 验周报路由与本地时区切日聚合在活体进程里真的接线了。
  *
  * 用法(需先构建三后端产物):
  *   npm run smoke:backends -- node-moonbit
@@ -224,6 +226,29 @@ const run = async () => {
     return x && y;
   }, 40_000, '两侧同步历史记下对端推来的文件');
   log('判据 4 通过:同步历史跨后端可读且设备归属正确');
+
+  // 判据 5:同步周报(同一份历史之上的聚合面)。只看结构与守恒关系 ——
+  // days 恒 7 格、逐日之和 == totals.total、目录行里有本次同步的目录。
+  // 切日按各端**本地时区**,具体日期键不该进判据(两台机器时区可以不同)。
+  const reportOk = async (port, token) => {
+    const rep = await api(port, '/api/report/weekly', token);
+    const days = rep.days ?? [];
+    if (days.length !== 7) return false;
+    const sum = days.reduce(
+      (acc, d) => acc + (d.add ?? 0) + (d.update ?? 0) + (d.delete ?? 0) + (d.conflict ?? 0),
+      0,
+    );
+    if (sum !== rep.totals?.total) return false;
+    // 至少有一条:窗口内确实读到历史。别要求「≥2」—— 首扫是基线、不计新增,
+    // 谁先起谁自己投的文件可能整条不进历史,只剩对端落地那一条(实测 Rust 侧就是 1)。
+    if (!((rep.totals?.total ?? 0) >= 1)) return false;
+    return (rep.folders ?? []).some((folder) => folder.id === 'main');
+  };
+  await waitFor(async () => {
+    const [x, y] = await Promise.all([reportOk(CTRL_A, TOKEN_A), reportOk(CTRL_B, TOKEN_B)]);
+    return x && y;
+  }, 40_000, '两侧同步周报可读且逐日守恒');
+  log('判据 5 通过:同步周报跨后端可读');
   log(`全部通过:${pairName}`);
 };
 

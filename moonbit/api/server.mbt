@@ -846,6 +846,9 @@ pub fn build_app(options : ApiOptions) -> @mocket.App {
   app.post("/api/folders/history/clear", event => {
     handle_clear_folder_history(options, event)
   })
+  // 同步周报(对齐 Node /api/report/weekly):近 7 天按本地时区切日的聚合,
+  // 数据取自上面那份历史 JSONL,见 api/report.mbt。
+  app.get("/api/report/weekly", event => handle_weekly_report(options, event))
   app.post("/api/folders", event => handle_add_folder(options, event))
   app.post("/api/pause", event => handle_pause(options, event))
   app.post("/api/folders/schedule", event => {
