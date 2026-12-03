@@ -63,6 +63,8 @@ jobs:
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           npm version "$VERSION" --no-git-tag-version --allow-same-version
+          npm run sync:versions
+          npm run check:versions
 
       - name: Publish(Trusted Publishing,无 NPM_TOKEN)
         run: npm publish

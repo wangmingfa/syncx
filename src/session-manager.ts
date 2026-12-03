@@ -898,6 +898,14 @@ export class SyncSessionManager {
   private readonly driftSampleN: number;
   private readonly driftIntervalMs: number;
   /**
+   * 上一轮已写进同步历史的漂移检出指纹(目录 → 指纹集合)。
+   *
+   * 一个没人修的漂移会**每一轮都命中**:哨兵半小时一轮,不去重的话同一处不一致一天能往
+   * 时间线里灌 48 条,真正的新事件反而被埋掉。只跟**紧邻的上一轮**比 —— 修好之后又坏是
+   * 新的交付事件,该记;去掉这段内存也没关系,最多重启后把当轮重记一遍。
+   */
+  private driftReported = new Map<string, Set<string>>();
+  /**
    * 全局暂停开关(config.paused 的内存镜像):为 true 时所有目录的数据面停摆。
    * 构造时从配置读取,热重载 / setGlobalPaused 时同步;各目录自己的 paused
    * 存在 folder.config 上,两者任一生效即视为暂停(见 folderPausedNow)。
@@ -1522,17 +1530,24 @@ export class SyncSessionManager {
   }
 
   /**
-   * drift 哨兵一轮审计的去向:**只落日志**。
+   * drift 哨兵一轮审计的去向:计数行落日志,**真实检出**另落同步历史。
    *
    * 计数行无条件打(哪怕 sampled=0):没有它,「这一片舰队内容一致」与「哨兵根本没跑起来」
    * 在日志里是同一副样子。检出明细另起行、按检出类别给 WARN/DEBUG —— 盘读不出是常态
    * (刚改完、正被移走),把它做成 WARN 只会训练用户无视这个前缀。
    *
    * 不走 folderErrors:那条通道一个目录只有一个槽位、且下一轮干净扫描就清横幅,而扫描周期
-   * 是秒级 —— 半小时一次的哨兵检出会在目录卡上闪一下就没,既不可靠也不如日志可回溯。
+   * 是秒级 —— 半小时一次的哨兵检出会在目录卡上闪一下就没。检出改记同步历史的 `drift`
+   * 动作,UI 从「漂移审计」入口筛这个动作,跨重启可查;unreadable 不计入历史(它不是漂移)。
+   *
+   * 历史只记**新出现**的检出(与上一轮逐条比指纹):同一处不一致连续命中不重复入库,
+   * 否则一天 48 条把时间线填满。日志仍然每轮照打(排查要看「这一轮抽到了什么」)。
    */
   private reportDrift(folderId: string, report: DriftReport): void {
     const { summary } = report;
+    const peer = report.peer && report.peer !== 'local' ? report.peer : undefined;
+    const previous = this.driftReported.get(folderId);
+    const current = new Set<string>();
     this.logger.info(
       `audit folder=${folderId} peer=${report.peer || '?'} round=${report.round}` +
       ` candidates=${summary.candidates} sampled=${summary.sampled}` +
@@ -1541,9 +1556,27 @@ export class SyncSessionManager {
     for (const f of report.findings) {
       const line = `drift folder=${folderId} peer=${report.peer || '?'} ${f.kind} ${f.path}` +
         `${f.slot >= 0 ? ` slot=${f.slot}` : ''}: ${f.detail}`;
-      if (f.kind === 'unreadable') this.logger.debug(line);
-      else this.logger.warn(line);
+      if (f.kind === 'unreadable') {
+        this.logger.debug(line);
+        continue;
+      }
+      this.logger.warn(line);
+      const fingerprint = `${f.kind}|${f.path}|${f.slot}|${f.detail}`;
+      current.add(fingerprint);
+      if (previous?.has(fingerprint)) continue;
+      recordSyncEvent(this.configPath, {
+        ts: Date.now(),
+        folderId,
+        path: f.path,
+        action: 'drift',
+        direction: peer ? 'remote' : 'local',
+        ...(peer ? { deviceId: peer } : {}),
+        kind: f.kind,
+        slot: f.slot,
+        detail: f.detail,
+      });
     }
+    this.driftReported.set(folderId, current);
   }
 
   /**

@@ -76,6 +76,8 @@ export interface StatusContext extends FolderDiffApi {
   openHistory: (f: FolderInfo) => void;
   /** 打开全局时间线(跨目录同步记录归并视图;与 openHistory 共用弹窗,互斥打开)。 */
   openGlobalHistory: () => void;
+  /** 打开漂移审计视图(全局历史预筛 drift 动作)。 */
+  openDriftAudit: () => void;
   /** 打开某目录的冲突收件箱(残留 .sync-conflict-* 副本的列表面板)。 */
   openConflicts: (f: FolderInfo) => void;
   /** 非空 = 打开该目录的冲突收件箱(StatusPage 挂 ConflictModal 用)。 */

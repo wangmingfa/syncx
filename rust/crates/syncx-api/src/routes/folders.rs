@@ -114,7 +114,7 @@ fn parse_history_query(ctx: &Ctx, max_events: usize) -> Result<(usize, HistoryFi
         }
     }
     if let Some(value) = &action {
-        if !["add", "update", "delete", "conflict"].contains(&value.as_str()) {
+        if !["add", "update", "delete", "conflict", "drift"].contains(&value.as_str()) {
             bad.push("action");
         }
     }
@@ -1455,6 +1455,7 @@ fn history_page(state: &AppState) -> Response {
             "update" => "修改".to_string(),
             "delete" => "删除".to_string(),
             "conflict" => "冲突".to_string(),
+            "drift" => "漂移".to_string(),
             other => other.to_string(),
         }
     };

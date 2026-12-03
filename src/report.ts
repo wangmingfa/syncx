@@ -103,6 +103,8 @@ export function aggregateWeeklyReport(
     for (const ev of f.events) {
       if (ev.ts < oldestIn) oldestIn = ev.ts;
       if (ev.ts < fromTs) continue;
+      // 漂移检出不是一次文件变更,不进周报趋势;否则审计间隔一变,柱图就跟着抖。
+      if (ev.action === 'drift') continue;
       row[ev.action] += 1;
       row.total += 1;
       const di = dayIndex.get(dayKey(ev.ts));

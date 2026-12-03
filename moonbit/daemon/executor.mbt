@@ -14,9 +14,10 @@
 ///    墓碑把对端也删掉。
 ///  - **先写临时文件,fsync 后原子 rename 换入**;写一半崩了也不会污染目标文件。
 ///
-/// 与 Rust 版的刻意偏差:MoonBit 侧暂未移植断点续传中间态(`partial.rs` 的
-/// manifest/位图机器),接收以「整份内容 → tmp → 验块 → rename」的简化管线落地;
-/// tmp/sidecar 残骸的回收仍由扫描器按 TTL 负责。
+/// 与 Rust 版的刻意偏差:断点续传中间态已移植(`partial.mbt`:块落
+/// `<target>.syncx-tmp` + 位图 sidecar,重连只请求缺块),但落地仍走本层
+/// 「读回整份 → tmp → fsync → rename」,大文件落地瞬间多一遍整读整写(Rust
+/// 是 tmp 直接 rename);tmp/sidecar 残骸的回收仍由扫描器按 TTL 负责。
 
 ///|
 /// 每路径保留的版本份数上限的默认值(设置页可调)。

@@ -15,7 +15,7 @@ const props = defineProps<{
   device: DeviceInfo | null;
   direct: DirectApi;
   busy: boolean;
-  /** 本机后端能否把多个文件打成一个 zip(目前只有 Node 后端实现了打包)。 */
+  /** 本机后端能否把多个文件打成一个 zip(由后端 direct.zip 能力声明,Node/Rust 支持)。 */
   zipSupported: boolean;
 }>();
 const emit = defineEmits<{ close: [] }>();

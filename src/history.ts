@@ -2,7 +2,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { dirname, join } from 'node:path';
 
 /** 同步记录的变更动作。 */
-export type SyncAction = 'add' | 'update' | 'delete' | 'conflict';
+export type SyncAction = 'add' | 'update' | 'delete' | 'conflict' | 'drift';
 
 /** 变更方向:local=本机扫描发现,remote=对端推送过来。 */
 export type SyncDirection = 'local' | 'remote';
@@ -26,6 +26,12 @@ export interface SyncEvent {
    * 拉块,给它配耗时等于编一个数。
    */
   durationMs?: number;
+  /** 漂移审计的检出类别;仅 action='drift' 时有值。unreadable 不记历史。 */
+  kind?: 'declared' | 'disk';
+  /** 漂移审计命中的块下标(CDC 口径为第几个内容块);仅 action='drift' 时有值。 */
+  slot?: number;
+  /** 漂移审计的指纹对比证据;仅 action='drift' 时有值。 */
+  detail?: string;
 }
 
 /** 每个目录保留的最大记录条数(超出后整文件轮转,仅保留最近 N 条)。 */

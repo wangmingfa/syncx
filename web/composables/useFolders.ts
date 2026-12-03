@@ -26,6 +26,8 @@ export function useFolders(deps: CoreDeps): {
   openHistory: (f: FolderInfo) => void;
   /** 打开全局时间线(HistoryModal 的全局模式,跨目录归并视图)。 */
   openGlobalHistory: () => void;
+  /** 打开漂移审计视图:全局历史 + 预筛 action=drift(只看检出,不看普通同步记录)。 */
+  openDriftAudit: () => void;
   /** 打开某目录的冲突收件箱(ConflictModal;列残留冲突副本并提供处理动作)。 */
   openConflicts: (f: FolderInfo) => void;
   /** 打开某目录的文件版本弹窗(拉取与展示在 VersionsModal 内)。 */
@@ -43,6 +45,8 @@ export function useFolders(deps: CoreDeps): {
   historyFolder: Ref<FolderInfo | null>;
   /** 为真 = 以全局模式打开同步记录弹窗(与 historyFolder 互斥)。 */
   historyGlobal: Ref<boolean>;
+  /** 为真 = 同步记录弹窗以「漂移审计」模式打开(预筛 drift 动作)。 */
+  historyDrift: Ref<boolean>;
   /** 非空 = 打开该目录的冲突收件箱。 */
   conflictsFolder: Ref<FolderInfo | null>;
   /** 非空 = 打开该目录的文件版本弹窗。 */
@@ -376,13 +380,21 @@ export function useFolders(deps: CoreDeps): {
   // 两者互斥(开一个必关另一个),同一个 HistoryModal 靠 mode 区分数据源与「目录」列。
   const historyFolder = ref<FolderInfo | null>(null);
   const historyGlobal = ref(false);
+  const historyDrift = ref(false);
   function openHistory(f: FolderInfo): void {
     historyGlobal.value = false;
+    historyDrift.value = false;
     historyFolder.value = f;
   }
   function openGlobalHistory(): void {
     historyFolder.value = null;
+    historyDrift.value = false;
     historyGlobal.value = true;
+  }
+  function openDriftAudit(): void {
+    historyFolder.value = null;
+    historyGlobal.value = true;
+    historyDrift.value = true;
   }
 
   // 冲突收件箱:非空 = 打开该目录的冲突副本处理面板
@@ -517,6 +529,7 @@ export function useFolders(deps: CoreDeps): {
     openEditDevices,
     openHistory,
     openGlobalHistory,
+    openDriftAudit,
     openConflicts,
     openVersions,
     openIgnoreEditor,
@@ -532,6 +545,7 @@ export function useFolders(deps: CoreDeps): {
     prioritizeFile,
     historyFolder,
     historyGlobal,
+    historyDrift,
     conflictsFolder,
     versionsFolder,
     toggleFolderPaused,

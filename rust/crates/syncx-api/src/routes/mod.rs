@@ -167,7 +167,7 @@ pub fn router(state: Arc<AppState>) -> axum::Router {
         .route("/api/events", get(crate::ws_routes::events))
         .route("/api/terminal", get(crate::ws_routes::terminal))
         .route("/", any(dispatch))
-        .route("/*rest", any(dispatch))
+        .route("/{*rest}", any(dispatch))
         .with_state(state)
 }
 
@@ -194,5 +194,30 @@ pub fn file_response(path: std::path::PathBuf) -> Response {
                 .unwrap_or_else(|_| util::error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))
         }
         Err(error) => util::error(StatusCode::BAD_REQUEST, &error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::router;
+    use crate::deps::{AppState, ControlDeps};
+    use std::sync::Arc;
+
+    /// axum 0.8 会把旧式通配路由判成非法并直接 panic,控制面根本起不来。
+    /// 这里守住「路由能构建」这条底线,避免只有真 daemon 启动时才暴露。
+    #[test]
+    fn router_builds_with_catch_all_route() {
+        let dir = std::env::temp_dir().join(format!(
+            "syncx-router-catchall-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = Arc::new(AppState::new(ControlDeps::new("token", dir.join("config.json"))));
+        let _ = router(state);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

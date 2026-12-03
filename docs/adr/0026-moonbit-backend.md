@@ -76,6 +76,12 @@ Rust 共用同一套「查 Release → 匹配资产 → SHA-256 → 换入 → �
 
 沿用 `package.json` 的 `version`:CI 在构建前 sed 注入(mvm 同款),npm、Rust、
 MoonBit 三个 Release 资产永远同版本号,tag(`v*`)一次触发三条 workflow。
+`moonbit/core/version.mbt` 的 `VERSION` 是用户可见版本(hello 自述、自更新对比),
+本地开发必须与 `package.json` 一致;`moonbit/moon.mod` 的 `version` 只是模块元数据
+(依赖解算),但同样跟着走 —— 两个 0.x 数字并存时没人愿意去查哪个才算数。
+两处由 `npm run sync:versions`(`scripts/sync-moonbit-version.mjs`)一起改写,
+`npm run check:versions`(`scripts/check-moonbit-version.mjs`)校验,已接入 `ci.yml`;
+三个发布 workflow 都在 `npm version` 之后跑这同一对命令,不再各写一段 sed / node -e。
 
 ### 5. `/api/status` 与前端
 

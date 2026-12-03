@@ -245,6 +245,7 @@ pub(all) struct PeerSessionMeta {
   platform : String?
   hostname : String?
   url : String?
+  caps : Array[String]
 }
 
 pub struct PeerSessionRegistry {
@@ -254,6 +255,7 @@ pub fn PeerSessionRegistry::devices(Self) -> Array[String]
 pub fn PeerSessionRegistry::lookup(Self, String) -> PeerSessionMeta?
 pub fn PeerSessionRegistry::new() -> Self
 pub fn PeerSessionRegistry::register(Self, String, PeerSessionMeta) -> Unit
+pub fn PeerSessionRegistry::register_caps(Self, String, Array[String]) -> Unit
 pub fn PeerSessionRegistry::register_hello(Self, String, String, String?, String?) -> Unit
 pub fn PeerSessionRegistry::size(Self) -> Int32
 pub fn PeerSessionRegistry::unregister(Self, String) -> Unit

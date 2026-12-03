@@ -458,7 +458,7 @@ export interface SyncEventItem {
   ts: number;
   folderId: string;
   path: string;
-  action: 'add' | 'update' | 'delete' | 'conflict';
+  action: 'add' | 'update' | 'delete' | 'conflict' | 'drift';
   direction: 'local' | 'remote';
   deviceId?: string;
   /** 所属目录的共享路径(仅全局时间线 /api/history 补;单目录查询无此字段)。 */
@@ -469,6 +469,10 @@ export interface SyncEventItem {
    * 整片显示成"小于1秒"。
    */
   durationMs?: number;
+  /** 漂移审计检出类别与证据(仅 action='drift');unreadable 不记历史。 */
+  kind?: 'declared' | 'disk';
+  slot?: number;
+  detail?: string;
 }
 
 /**

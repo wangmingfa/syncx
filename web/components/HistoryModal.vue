@@ -13,6 +13,8 @@ const props = defineProps<{
   folder: { id?: string; path: string } | null;
   /** 为真 = 全局时间线模式(与 folder 互斥;拉 /api/history,多一列「目录」)。 */
   global?: boolean;
+  /** 为真 = 漂移审计模式:预筛 drift 动作,只展示检出;父级同时置 global。 */
+  drift?: boolean;
   /** 轻提示(父级 useToast 提供)。 */
   notify: (msg: string, kind?: 'info' | 'alert') => void;
 }>();
@@ -43,7 +45,7 @@ const limit = ref(FIRST_LIMIT);
 // 筛选状态:选项即发请求(服务端筛选);搜索框防抖 350ms 后才进 appliedQuery
 const filterDir = ref<'all' | 'local' | 'remote'>('all');
 const filterDevice = ref('all');
-const filterAction = ref<'all' | 'add' | 'update' | 'delete' | 'conflict'>('all');
+const filterAction = ref<'all' | 'add' | 'update' | 'delete' | 'conflict' | 'drift'>('all');
 const filterQuery = ref('');
 const appliedQuery = ref('');
 let queryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -89,16 +91,16 @@ watch(
 onBeforeUnmount(() => clearTimeout(queryTimer));
 
 watch(
-  [() => props.folder, () => props.global],
-  ([f, g]) => {
+  [() => props.folder, () => props.global, () => props.drift],
+  ([f, g, drift]) => {
     if (!f && !g) return;
     lastPath.value = f?.path ?? '';
     lastFolderId.value = f ? f.id ?? f.path : '';
-    // 换目标(目录/全局)= 换上下文:筛选、防抖、统计全部归零,不带旧条件去查新目标
+    // 换目标(目录/全局/审计)= 换上下文:筛选、防抖、统计全部归零,不带旧条件去查新目标
     clearTimeout(queryTimer);
     filterDir.value = 'all';
     filterDevice.value = 'all';
-    filterAction.value = 'all';
+    filterAction.value = drift ? 'drift' : 'all';
     filterQuery.value = '';
     appliedQuery.value = '';
     seenDevices.value = [];
@@ -187,7 +189,7 @@ function loadMore(): void {
 }
 
 function actionLabel(a: string): string {
-  return ({ add: '新增', update: '修改', delete: '删除', conflict: '冲突' } as Record<string, string>)[a] ?? a;
+  return ({ add: '新增', update: '修改', delete: '删除', conflict: '冲突', drift: '漂移' } as Record<string, string>)[a] ?? a;
 }
 
 function directionLabel(d: string): string {
@@ -208,7 +210,8 @@ async function copyHistory(): Promise<void> {
         directionLabel(ev.direction) +
         (ev.direction !== 'local' && ev.deviceId ? `：${ev.deviceId}` : '');
       const folderCol = props.global ? `${ev.folderPath ?? ev.folderId}\t` : '';
-      return `${folderCol}${fmtTime(ev.ts)}\t${formatDuration(ev.durationMs)}\t${actionLabel(ev.action)}\t${dir}\t${ev.path}`;
+      const evidence = ev.action === 'drift' && ev.detail ? `\t${ev.kind === 'declared' ? '双方宣告' : '盘上字节'} · 块 ${ev.slot} · ${ev.detail}` : '';
+      return `${folderCol}${fmtTime(ev.ts)}\t${formatDuration(ev.durationMs)}\t${actionLabel(ev.action)}\t${dir}\t${ev.path}${evidence}`;
     });
   const header = props.global ? '目录\t' : '';
   const text = `本机 ${deviceId.value} · 记录里的「本地」即本机，「对端」标注了来源设备 id\n\n${header}时间\t耗时\t动作\t方向\t路径\n${rows.join('\n')}`;
@@ -230,10 +233,12 @@ function historyCsv(rows: SyncEventItem[]): string {
   const header = props.global
     ? ['目录', '时间', '耗时', '动作', '方向', '设备ID', '路径']
     : ['时间', '耗时', '动作', '方向', '设备ID', '路径'];
+  if (props.drift) header.push('检出证据');
   const lines = rows.map((ev) => {
     // 耗时列与界面同一判据:没有可测起止的记录留空(不是 0、也不是"小于1秒")
     const base = [fmtTime(ev.ts), formatDuration(ev.durationMs), actionLabel(ev.action), directionLabel(ev.direction), ev.deviceId || deviceId.value, ev.path];
     const cells = props.global ? [ev.folderPath ?? ev.folderId, ...base] : base;
+    if (props.drift) cells.push(ev.detail ? `${ev.kind === 'declared' ? '双方宣告' : '盘上字节'} · 块 ${ev.slot} · ${ev.detail}` : '');
     return cells.map(csvEscape).join(',');
   });
   // BOM + CRLF:Excel 缺 BOM 会把 UTF-8 中文当本地码页(乱码),CRLF 兼容记事本
@@ -296,7 +301,7 @@ function askClearHistory(): void {
   <!-- 目录非空 = 单目录模式;global = 跨目录时间线(两者互斥,父级保证) -->
   <ModalShell
     :open="!!folder || !!global"
-    :title="global ? '同步记录 · 全部目录' : '同步记录'"
+    :title="drift ? '漂移审计 · 全部目录' : global ? '同步记录 · 全部目录' : '同步记录'"
     :description="global ? '' : lastPath"
     description-mono
     wide
@@ -307,7 +312,8 @@ function askClearHistory(): void {
   >
     <!-- 方向列的「本地 / 对端」与本机 id 成对出现:只标「对端：<id>」而不给本机 id,
          一串 id 里认不出哪台是自己。id 从注入的 status 取,与设备卡同源。 -->
-    <p class="modal-lead">本机 <code class="mono">{{ deviceId }}</code> · 记录里的「本地」即本机，「对端」标注了来源设备 id</p>
+    <p v-if="drift" class="modal-lead">本机 <code class="mono">{{ deviceId }}</code> · 这里只列抽样审计检出的内容不一致,不自动修复;「本地」= 盘与本机索引不符,「对端」= 两台对同一文件宣告不同</p>
+    <p v-else class="modal-lead">本机 <code class="mono">{{ deviceId }}</code> · 记录里的「本地」即本机，「对端」标注了来源设备 id</p>
 
     <!-- 筛选工具栏:条件是请求参数(服务端筛),改动即重查;搜索防抖 350ms。
          设备下拉**常驻**、非对端时禁用置灰 —— 动态插拔会撑出工具栏换行,
@@ -336,6 +342,7 @@ function askClearHistory(): void {
           <option value="update">修改</option>
           <option value="delete">删除</option>
           <option value="conflict">冲突</option>
+          <option value="drift">漂移</option>
         </select>
       </label>
       <n-input
@@ -366,7 +373,7 @@ function askClearHistory(): void {
         v-for="ev in events"
         :key="`${ev.folderId}|${ev.ts}|${ev.path}|${ev.action}|${ev.deviceId ?? ''}`"
         class="history-row"
-        :class="{ 'row-conflict': ev.action === 'conflict' }"
+        :class="{ 'row-conflict': ev.action === 'conflict', 'row-drift': ev.action === 'drift' }"
       >
         <span v-if="global" class="history-folder mono break" :title="ev.folderPath ?? ev.folderId">{{ ev.folderPath ?? ev.folderId }}</span>
         <!-- 耗时挂在时间下面而不是单开一列:行已经是 4~5 列、路径列最吃宽度,
@@ -382,7 +389,12 @@ function askClearHistory(): void {
         </span>
         <span class="history-action" :class="'act-' + ev.action">{{ actionLabel(ev.action) }}</span>
         <span class="history-dir" :class="ev.direction === 'local' ? 'dir-local' : 'dir-remote'">{{ directionLabel(ev.direction) }}{{ ev.direction !== 'local' && ev.deviceId ? `：${ev.deviceId}` : '' }}</span>
-        <span class="history-path mono break">{{ ev.path }}</span>
+        <span class="history-path mono break">
+          {{ ev.path }}
+          <span v-if="ev.action === 'drift' && ev.detail" class="drift-evidence">
+            {{ ev.kind === 'declared' ? '双方宣告' : '盘上字节' }} · 块 {{ ev.slot }} · {{ ev.detail }}
+          </span>
+        </span>
       </li>
     </ul>
 
@@ -404,3 +416,20 @@ function askClearHistory(): void {
     </template>
   </ModalShell>
 </template>
+
+<style scoped>
+/* 漂移检出是「该看一眼」的事件:左侧重色导引条 + 证据小字,与冲突行同族但不同色。
+   只作用在本组件自己的行节点上,不碰 style.css 里跨组件的 history 骨架。 */
+li.history-row.row-drift {
+  box-shadow: inset 3px 0 0 #c23730;
+}
+
+.drift-evidence {
+  display: block;
+  margin-top: 2px;
+  /* 证据是这条记录的全部价值,--muted 在白底只有 3.48:1,11px 读不动。 */
+  color: var(--muted-strong);
+  font-size: 11px;
+  line-height: 1.4;
+}
+</style>

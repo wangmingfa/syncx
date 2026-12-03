@@ -129,8 +129,8 @@ test "handshake: parse_x25519_der 严格校验" {
 
 ///|
 // verify_kx 的消息层校验:非法 base64 → Malformed;签名长度不是 64 字节 →
-// BadSignature。签名内容校验依赖 Ed25519,接入前是 TODO 占位(见
-// identity.mbt),不在这里测。
+// BadSignature。签名内容校验已由 Ed25519 验签覆盖(见 identity.mbt 与
+// identity_test.mbt),不在这里重复测。
 test "handshake: verify_kx 消息层校验" {
   let peer_pem = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAiojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=\n-----END PUBLIC KEY-----\n"
   // x25519 字段不是合法 base64 → Malformed

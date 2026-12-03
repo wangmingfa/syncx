@@ -251,6 +251,7 @@ pub async fn run_start(args : StartArgs) -> Unit {
               platform: None,
               hostname: None,
               url: None,
+              caps: [],
             })
             server.send_message(
               device,
@@ -269,6 +270,18 @@ pub async fn run_start(args : StartArgs) -> Unit {
         }
       },
       on_message: (device, message) => {
+        // kx 能力在服务端会话里已就绪(hello 之前),每条消息顺手补录一次:
+        // 幂等且开销可忽略,比在 on_connect 里等握手完成可靠。
+        match server_ref {
+          Some(server) => match server.connection(device) {
+            Some(info) => match info.caps {
+              Some(caps) => registry.register_caps(device, caps)
+              None => ()
+            }
+            None => ()
+          }
+          None => ()
+        }
         // hello 解析进会话注册表;git 提交通知/回执走镜像循环(处理到即回
         // 回执);其余 Control 维持丢弃(TODO:notify 扫描触发 / 中继);
         // 数据面消息按 folder 路由进 actor

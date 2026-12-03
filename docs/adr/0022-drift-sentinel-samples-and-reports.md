@@ -5,7 +5,9 @@
 Accepted. v1 of the ROADMAP item 「抽样审计(drift 哨兵)」. It rests on ADR-0002 (version vectors are
 the conflict primitive) and is deliberately shaped so it works on a mixed-version fleet (ADR-0018)
 without a wire change. Amended 2026-09-30 (still within v1, no wire change): the disk check moved
-off the peer round onto the scan clock — see 「The two checks run in different rounds」.
+off the peer round onto the scan clock — see 「The two checks run in different rounds」. Amended
+2026-12-03 (reporting surface only, still no repair): findings are also recorded as `drift`
+events in sync history and surfaced through a dedicated UI entry — see Consequences.
 
 ## Context
 
@@ -145,9 +147,19 @@ a sample it did not check.
 - **A round with nothing to audit still reports.** `candidates=0 sampled=0` is printed anyway,
   because "no drift" and "the sentinel never ran" must not be the same log. The counters are the
   negative control for the whole feature.
-- **Nothing reaches the UI.** Not `folderErrors`: that channel holds one slot per folder and a clean
-  scan clears it, so a finding raised once per half hour would flash and vanish. The log is the
-  surface for v1; a status-line or history entry needs a consumer that does not exist yet.
+- **The report is now in history and the UI, but repair is still refused.** A real finding
+  (`declared` / `disk`, never `unreadable`) is appended to the folder's sync history as a `drift`
+  action with `kind`, `slot` and the hash evidence in `detail`. The 「漂移审计」 entry in the folder
+  rail opens the global history filtered to that action, so a detection survives restarts and
+  retention rotation like any other history row. It still does not go through `folderErrors`: that
+  channel holds one slot per folder and a clean scan clears it, so a finding raised once per half
+  hour would flash and vanish. `drift` rows are excluded from the weekly report because an audit
+  finding is not a file change. Rows are deduplicated against the **immediately preceding round** by
+  a `kind|path|slot|detail` fingerprint: an unrepaired divergence is re-sampled every round, and
+  without this one bad block would add ~48 rows a day and bury the new event it is supposed to
+  announce. Only the preceding round is remembered — a bounded window, deliberately not a durable
+  ledger — so a finding that leaves the sample rotation and is hit again later is recorded again.
+  The decision against auto-repair (above) is untouched.
 - **A narrow false-positive window is accepted**: a local save landing within `MTIME_TOLERANCE_MS`
   (2 s) of the stat that produced the entry, same size, can raise one `disk` line that the next scan
   resolves on its own. Tightening it to a strict `mtime >` comparison would disable check B entirely
@@ -180,4 +192,5 @@ a sample it did not check.
   declarations old peers already send, so the sentinel works from the upgraded side alone. Nothing
   announces it and nothing can disagree about it.
 - Deferred, and blocked on the first real detection rather than on a date: repair policy, a
-  sampling-rate knob in config, an audit surface in the web UI, and cross-checking a third device.
+  sampling-rate knob in config, and cross-checking a third device. The UI/history surface was
+  added on 2026-12-03 without changing the sampling or repair decisions.

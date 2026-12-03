@@ -57,8 +57,9 @@ jobs:
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           node -e "const fs=require('fs');const p=JSON.parse(fs.readFileSync('package.json'));p.version='$VERSION';fs.writeFileSync('package.json',JSON.stringify(p,null,2)+'\n')"
-          # 同步注入 MoonBit 侧版本常量
-          sed -i.bak "s/pub const VERSION : String = \".*\"/pub const VERSION : String = \"$VERSION\"/" moonbit/core/version.mbt && rm -f moonbit/core/version.mbt.bak
+          # MoonBit 侧两处版本声明(version.mbt / moon.mod)跟着 package.json 走
+          npm run sync:versions
+          npm run check:versions
 
       - name: Install MoonBit toolchain
         shell: bash

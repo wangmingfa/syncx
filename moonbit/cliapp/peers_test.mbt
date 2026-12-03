@@ -22,7 +22,13 @@ test "会话注册表:登记/查询/撤销,hello 覆盖元数据但保留已知 
   // 出站拨号登记(url = 拨号地址)
   registry.register(
     "DEV-A",
-    { version: None, platform: None, hostname: None, url: Some("ws://10.0.0.2:22000") },
+    {
+      version: None,
+      platform: None,
+      hostname: None,
+      url: Some("ws://10.0.0.2:22000"),
+      caps: [],
+    },
   )
   assert_eq(registry.size(), 1)
   match registry.lookup("DEV-A") {
@@ -37,6 +43,17 @@ test "会话注册表:登记/查询/撤销,hello 覆盖元数据但保留已知 
       assert_eq(meta.platform, Some("darwin"))
       assert_eq(meta.hostname, Some("host-a"))
       assert_eq(meta.url, Some("ws://10.0.0.2:22000"))
+      assert_eq(meta.caps, [])
+    }
+    None => panic()
+  }
+  // kx 能力补录在 hello 之后:只改 caps,hello 已填字段不动
+  registry.register_caps("DEV-A", ["binary1", "direct1"])
+  match registry.lookup("DEV-A") {
+    Some(meta) => {
+      assert_eq(meta.version, Some("1.2.3"))
+      assert_eq(meta.url, Some("ws://10.0.0.2:22000"))
+      assert_eq(meta.caps, ["binary1", "direct1"])
     }
     None => panic()
   }
@@ -78,6 +95,7 @@ test "devices 合并:会话有/无两态,静态快照不被就地改写" {
       platform: Some("darwin"),
       hostname: Some("host-a"),
       url: Some("ws://10.0.0.2:22000"),
+      caps: ["binary1", "direct1"],
     },
   )
   let merged2 = @cliapp.merge_device_status(static_infos, registry)
@@ -88,6 +106,9 @@ test "devices 合并:会话有/无两态,静态快照不被就地改写" {
       assert_true(obj.get("platform") is Some(String("darwin")))
       assert_true(obj.get("hostname") is Some(String("host-a")))
       assert_true(obj.get("url") is Some(String("ws://10.0.0.2:22000")))
+      assert_true(
+        obj.get("caps") is Some(Array([String("binary1"), String("direct1")])),
+      )
     }
     _ => panic()
   }
@@ -99,7 +120,7 @@ test "devices 合并:会话有/无两态,静态快照不被就地改写" {
   // 元数据缺字段的会话:缺的键不上线(url None 不写键)
   registry.register(
     "DEV-A",
-    { version: Some("0.4.1"), platform: None, hostname: None, url: None },
+    { version: Some("0.4.1"), platform: None, hostname: None, url: None, caps: [] },
   )
   let merged3 = @cliapp.merge_device_status(static_infos, registry)
   match merged3[0] {
@@ -108,6 +129,7 @@ test "devices 合并:会话有/无两态,静态快照不被就地改写" {
       assert_true(obj.get("version") is Some(String("0.4.1")))
       assert_true(obj.get("platform") is None)
       assert_true(obj.get("url") is None)
+      assert_true(obj.get("caps") is None)
     }
     _ => panic()
   }

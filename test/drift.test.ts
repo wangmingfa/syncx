@@ -22,6 +22,7 @@ import { createSyncPeer, type DriftState, type PeerTransport } from '../src/peer
 import { loadConfig } from '../src/config.js';
 import { loadOrCreateIdentity } from '../src/identity.js';
 import { SyncSessionManager } from '../src/session-manager.js';
+import { listSyncHistory } from '../src/history.js';
 import type { BlockRequest } from '../src/messages.js';
 import type { IndexEntry } from '../src/index.js';
 import {
@@ -879,6 +880,62 @@ describe('接线:session-manager 的本地巡检按时钟跑(peer=local)', () =>
         const drift = h.lines.find((l) => l.includes('drift folder=main peer=local disk victim.bin'));
         expect(drift).toBeDefined();
         expect(drift).toContain('slot=0');
+      } finally {
+        h.manager.close();
+        rmDir(h.dir);
+      }
+    });
+  });
+
+  it('检出除了日志还落同步历史:drift 动作带类别/块号/证据', async () => {
+    await withKnobs('8', '0', async () => {
+      const h = bootLocal('syncx-drift-history-');
+      try {
+        writeFileSync(join(h.share, 'victim.bin'), Buffer.alloc(64, 3));
+        const victimMs = Math.trunc(statSync(join(h.share, 'victim.bin')).mtimeMs);
+        utimesSync(join(h.share, 'victim.bin'), new Date(victimMs), new Date(victimMs));
+        await h.manager.runScan();
+        corruptByte(join(h.share, 'victim.bin'), 0);
+        await h.manager.runScan();
+
+        const events = listSyncHistory(join(h.dir, 'config.json'), 'main');
+        const drift = events.filter((e) => e.action === 'drift');
+        expect(drift).toHaveLength(1);
+        expect(drift[0]).toMatchObject({
+          path: 'victim.bin',
+          direction: 'local',
+          kind: 'disk',
+          slot: 0,
+        });
+        expect(drift[0]?.detail).toContain('declared');
+        expect(drift[0]?.deviceId).toBeUndefined();
+      } finally {
+        h.manager.close();
+        rmDir(h.dir);
+      }
+    });
+  });
+
+  it('同一处不一致连续命中只记一次:指纹没变就不重复入库', async () => {
+    await withKnobs('8', '0', async () => {
+      const h = bootLocal('syncx-drift-history-dedupe-');
+      try {
+        writeFileSync(join(h.share, 'victim.bin'), Buffer.alloc(64, 3));
+        const victimMs = Math.trunc(statSync(join(h.share, 'victim.bin')).mtimeMs);
+        utimesSync(join(h.share, 'victim.bin'), new Date(victimMs), new Date(victimMs));
+        await h.manager.runScan();
+        corruptByte(join(h.share, 'victim.bin'), 0);
+        await h.manager.runScan();
+        const driftEvents = (): number =>
+          listSyncHistory(join(h.dir, 'config.json'), 'main').filter((e) => e.action === 'drift').length;
+        expect(driftEvents()).toBe(1);
+        // 没人修的漂移下一轮照样会被抽到,但证据一模一样 → 不写第二条
+        await h.manager.runScan();
+        expect(driftEvents()).toBe(1);
+        // 再坏一个字节:证据变了,是新的不一致,该记
+        corruptByte(join(h.share, 'victim.bin'), 1);
+        await h.manager.runScan();
+        expect(driftEvents()).toBe(2);
       } finally {
         h.manager.close();
         rmDir(h.dir);

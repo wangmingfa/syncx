@@ -210,6 +210,7 @@ const {
   openEditDevices,
   openHistory,
   openGlobalHistory,
+  openDriftAudit,
   openConflicts,
   openVersions,
   openIgnoreEditor,
@@ -272,6 +273,7 @@ const headActions = computed<RailAction[]>(() => {
   const actions: RailAction[] = [
     { key: 'rescan', icon: 'rescan', menuLabel: '扫描全部', disabled: b, tooltip: '扫描全部目录', onClick: () => rescan() },
     { key: 'global-history', icon: 'history', menuLabel: '全局记录', tooltip: '全局同步记录:跨目录的归并时间线', onClick: () => openGlobalHistory() },
+    { key: 'drift-audit', icon: 'shield', menuLabel: '漂移审计', tooltip: '漂移审计:跨目录查看内容不一致的检出记录(只报不回修)', onClick: () => openDriftAudit() },
     { key: 'report', icon: 'report', menuLabel: '同步周报', tooltip: '同步周报:近 7 天变更趋势 / 目录贡献 / 冲突汇总', onClick: () => (reportOpen.value = true) },
   ];
   // 「一键推送」:只在有 git 仓库目录时出现 —— 其余目录连仓库都不是,点了也推不出任何东西。

@@ -157,7 +157,7 @@ watchEffect(() => {
 });
 
 // 需要本页模板双向绑定的模态状态:必须提到顶层,否则 <script setup> 模板不会自动拆包 Ref
-const { historyFolder, historyGlobal, versionsFolder, ignoreFolder, e2eFolder, conflictsFolder, editDevicesOpen, editFolder, saveEditDevices } = folders;
+const { historyFolder, historyGlobal, historyDrift, versionsFolder, ignoreFolder, e2eFolder, conflictsFolder, editDevicesOpen, editFolder, saveEditDevices } = folders;
 const { upgrading, askSelfUpdate, uploadOpen, openUpload, selectUploadFile } = selfUpdate;
 const { showToast } = useToast();
 
@@ -211,6 +211,7 @@ function onPackageDrop(file: File): void {
 function closeHistoryModal(): void {
   historyFolder.value = null;
   historyGlobal.value = false;
+  historyDrift.value = false;
 }
 
 // 向整棵子树注入共享上下文,子组件用 useStatusContext() 取用,无需层层 props 透传
@@ -329,7 +330,7 @@ provide(StatusContextKey, {
     <GuideModal :open="showGuide" :is-dev="isDev" :control-port="controlPort" @close="showGuide = false" />
 
     <!-- 同步记录弹窗 -->
-    <HistoryModal :folder="historyFolder" :global="historyGlobal" :notify="showToast" @close="closeHistoryModal" />
+    <HistoryModal :folder="historyFolder" :global="historyGlobal" :drift="historyDrift" :notify="showToast" @close="closeHistoryModal" />
 
     <!-- 文件版本弹窗 -->
     <VersionsModal :folder="versionsFolder" :notify="showToast" :changed="refreshStatus" @close="versionsFolder = null" />

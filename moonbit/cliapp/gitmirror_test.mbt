@@ -360,6 +360,7 @@ async test "镜像 flush:来源会话不在则挂起,在线且树干净则跳过
       platform: None,
       hostname: None,
       url: None,
+      caps: [],
     })
     mirror.flush()
     assert_false(mirror.has_slot("f1"))
@@ -439,6 +440,7 @@ async test "镜像 flush:范围收敛 + 多笔脉络消息 + 中继与回声登�
       platform: None,
       hostname: None,
       url: None,
+      caps: [],
     })
     // 中继记录器:DEV-B 在线收中继(DEV-C 未登记 = 离线)
     let relayed : Ref[Array[@net.ControlMessage]] = Ref([])
@@ -521,6 +523,7 @@ async test "镜像 flush:提交失败退避,通知不丢" {
       platform: None,
       hostname: None,
       url: None,
+      caps: [],
     })
     let (mirror, handle, _) = gm_mirror_repo(
       group,
@@ -755,6 +758,7 @@ async test "结算对齐:混合批次只提交落齐文件,半途进漂移台账
       platform: None,
       hostname: None,
       url: None,
+      caps: [],
     })
     mirror.on_notify(
       gm_notify(
@@ -832,6 +836,7 @@ async test "结算对齐:全不对齐不提交但照常结算" {
       platform: None,
       hostname: None,
       url: None,
+      caps: [],
     })
     mirror.on_notify(
       gm_notify(
@@ -888,6 +893,7 @@ async test "漂移自愈:落齐补收敛提交,剩余保留,收敛清空台账" 
       platform: None,
       hostname: None,
       url: None,
+      caps: [],
     })
     // 先把两份索引声明落齐,再统一写盘半途内容(扫描是全树入库,后一次扫描
     // 会把先写的半途内容重新索引回对齐态,欠账前提会被冲掉)
@@ -1009,6 +1015,7 @@ async test "漂移台账:重启后从盘上恢复,自愈继续" {
       platform: None,
       hostname: None,
       url: None,
+      caps: [],
     })
     gm_land(handle, "f1", repo, "b.txt", "final-b")
     @fs.write_file("\{repo}/b.txt", "half-way")
@@ -1073,6 +1080,7 @@ async test "自动提交失败弹窗:status 折算失败口径,retry 重置计�
       platform: None,
       hostname: None,
       url: None,
+      caps: [],
     })
     let (mirror, handle, _) = gm_mirror_repo(
       group,

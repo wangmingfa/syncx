@@ -37,7 +37,7 @@ function parseHistoryQuery(
   const actionRaw = url.searchParams.get('action');
   const bad: string[] = [];
   if (directionRaw && directionRaw !== 'local' && directionRaw !== 'remote') bad.push('direction');
-  if (actionRaw && !['add', 'update', 'delete', 'conflict'].includes(actionRaw)) bad.push('action');
+  if (actionRaw && !['add', 'update', 'delete', 'conflict', 'drift'].includes(actionRaw)) bad.push('action');
   if (bad.length > 0) {
     return { error: `invalid ${bad.join(', ')} parameter` };
   }
@@ -574,7 +574,7 @@ export async function tryFolderRoutes(
   }
 
   // GET /api/folders/history?folderId=xxx[&limit=N][&direction=local|remote][&device=ID]
-  //     [&action=add|update|delete|conflict][&q=关键词]
+  //     [&action=add|update|delete|conflict|drift][&q=关键词]
   // : 读取某目录的同步记录(服务端筛选,倒序)。响应除事件外还带 total/matched/oldestTs/
   // maxRetention,前端「共 N 条 / 最早记录 / 加载更多」全靠这几个口径,不再靠猜加载长度。
   if (req.method === 'GET' && req.url && path === '/api/folders/history' && getFolderHistory) {
@@ -630,7 +630,7 @@ export async function tryFolderRoutes(
     } catch (e) {
       errorText = e instanceof Error ? e.message : '读取同步记录失败';
     }
-    const actionZh: Record<string, string> = { add: '新增', update: '修改', delete: '删除', conflict: '冲突' };
+    const actionZh: Record<string, string> = { add: '新增', update: '修改', delete: '删除', conflict: '冲突', drift: '漂移' };
     const rows = events
       .map((ev) => {
         const dir = ev.direction === 'local' ? '本地' : `对端${ev.deviceId ? `:${escapeHtml(ev.deviceId)}` : ''}`;

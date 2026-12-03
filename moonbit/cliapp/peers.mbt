@@ -57,6 +57,9 @@ pub(all) struct PeerSessionMeta {
   platform : String?
   hostname : String?
   url : String?
+  /// 对端在 kx 里宣告的能力(二进制信封 / 直发),供 `/api/status.devices`
+  /// 的前端直发门控使用;空数组表示旧对端没宣告。
+  caps : Array[String]
 }
 
 ///|
@@ -124,14 +127,42 @@ pub fn PeerSessionRegistry::register_hello(
   platform : String?,
   hostname : String?,
 ) -> Unit {
-  let kept = match self.lookup(device_id) {
-    Some(existing) => existing.url
+  let existing = self.lookup(device_id)
+  let kept_url = match existing {
+    Some(meta) => meta.url
     None => None
+  }
+  let kept_caps = match existing {
+    Some(meta) => meta.caps
+    None => []
   }
   self.register(
     device_id,
-    { version: Some(version), platform, hostname, url: kept },
+    { version: Some(version), platform, hostname, url: kept_url, caps: kept_caps },
   )
+}
+
+///|
+/// kx 握手完成后补录对端能力,保留 hello 已填的其它字段。
+/// 握手先于 hello 完成,所以能力只能在这条路径上补,不能等 hello。
+pub fn PeerSessionRegistry::register_caps(
+  self : PeerSessionRegistry,
+  device_id : String,
+  caps : Array[String],
+) -> Unit {
+  match self.lookup(device_id) {
+    Some(meta) => self.register(
+      device_id,
+      {
+        version: meta.version,
+        platform: meta.platform,
+        hostname: meta.hostname,
+        url: meta.url,
+        caps: caps,
+      },
+    )
+    None => ()
+  }
 }
 
 ///|
@@ -177,6 +208,15 @@ pub fn merge_device_status(
             match meta.url {
               Some(u) => out.set("url", Json::string(u))
               None => ()
+            }
+            // 与 Node/Rust 的 /api/status.devices 同形:前端直发按钮按
+            // caps 含 direct1 门控,缺键就会把能收的设备误判成旧版本。
+            if !meta.caps.is_empty() {
+              let cap_values : Array[Json] = []
+              for cap in meta.caps {
+                cap_values.push(Json::string(cap))
+              }
+              out.set("caps", Json::array(cap_values))
             }
           }
           None => ()
@@ -396,10 +436,17 @@ async fn outbound_peer_loop(
           "connected to configured peer {DeviceId} ({Url})",
           [Json::string(device_id), Json::string(url)],
         )
-        // 会话登记 + 主动 hello 宣告(版本/平台/主机名;生命周期跟随会话)
+        // 会话登记 + 主动 hello 宣告(版本/平台/主机名;能力从 kx 结果取)
+        let caps : Array[String] = []
+        if client.supports_binary() {
+          caps.push(@net.CAP_BINARY1)
+        }
+        if client.supports_direct1() {
+          caps.push(@net.CAP_DIRECT1)
+        }
         registry.register(
           device_id,
-          { version: None, platform: None, hostname: None, url: Some(url) },
+          { version: None, platform: None, hostname: None, url: Some(url), caps: caps },
         )
         client.send_message(
           @net.WireMessage::Control(

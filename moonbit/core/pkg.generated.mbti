@@ -30,7 +30,7 @@ pub const SCHEDULE_MAX_WINDOWS : Int32 = 8
 
 pub const TEXT_COMPARE_MAX_BYTES : Int64 = 2097152
 
-pub const VERSION : String = "0.4.1"
+pub const VERSION : String = "0.6.1"
 
 pub fn assert_format_version(Int32) -> Unit raise FormatVersionError
 

@@ -175,7 +175,7 @@ async fn read_message_capped(msg : @websocket.Message) -> Bytes raise PeerError 
       if buf.length() + n > cap {
         raise PeerError::TooLarge("入站消息超出 64MB 上限")
       }
-      buf.write_bytes(chunk.unsafe_reinterpret_as_bytes()[0:n])
+      buf.write_bytesview(chunk.unsafe_reinterpret_as_bytes()[0:n])
     }
   }
   buf.to_bytes()
