@@ -135,7 +135,11 @@ fn purge_block_retries(session : PeerSession, path : String) -> Unit {
 ///|
 /// 周期泵:处理到期的块重试。到期未响应 → 重发并记 `block_retry` 事件;
 /// 重发次数已达上限 → 摘台账并放弃整条接收(`block_giveup` 事件)。
-async fn poll_block_retries(session : PeerSession, now : Int64) -> Unit {
+async fn poll_block_retries(
+  ledger : Map[String, ReceiveClaim],
+  session : PeerSession,
+  now : Int64,
+) -> Unit {
   let due : Array[String] = []
   for key, entry in session.block_retries {
     if now >= entry.deadline {
@@ -149,7 +153,7 @@ async fn poll_block_retries(session : PeerSession, now : Int64) -> Unit {
     }
     if entry.retries >= MAX_BLOCK_RETRIES {
       let _ = session.block_retries.remove(key)
-      drop_if_unservable(session, entry.request.path)
+      drop_if_unservable(ledger, session, entry.request.path)
     } else {
       entry.retries += 1
       entry.deadline = now + BLOCK_REQUEST_TIMEOUT_MS
@@ -169,7 +173,11 @@ async fn poll_block_retries(session : PeerSession, now : Int64) -> Unit {
 /// 重连后 `open_receive` 从位图续传。放弃是安全的,自愈路径有三
 /// (对齐 Rust `drop_if_unservable` 的论证):
 /// 对端推墓碑 / 对端文件回来推新版本增量 / 任何重连互发全量索引。
-async fn drop_if_unservable(session : PeerSession, path : String) -> Unit {
+async fn drop_if_unservable(
+  ledger : Map[String, ReceiveClaim],
+  session : PeerSession,
+  path : String,
+) -> Unit {
   for _, entry in session.block_retries {
     if entry.request.path == path {
       return // 还有别的块在途:整条还没到放弃的时候
@@ -178,6 +186,8 @@ async fn drop_if_unservable(session : PeerSession, path : String) -> Unit {
   match session.pending.remove_and_get(path) {
     Some(pending) => {
       pending.store.abort(keep_partial=true)
+      // 放弃了就不该再占着认领:别的会话(或下一轮自己)可以立刻接手
+      release_claim(ledger, session, path)
       session.events.push({ path, direction: "remote", action: "block_giveup", })
     }
     None => ()

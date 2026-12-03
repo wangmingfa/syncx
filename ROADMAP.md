@@ -83,6 +83,13 @@
       顺带修掉一个既有陷阱:控制端口被占时 `@api.serve` 的 bind 在 moonbitlang/async
       0.22.5 上会**静默挂住**(不报错也不退出),现由同步 `connect` 预检
       (`cliapp/port_probe.c`)在启动最早期拦下,退出码 1 + 可读原因。
+- [x] **接收认领台账**(2026-12-03 补齐 MoonBit,三端齐):`daemon/ledger.mbt` 把「同一路径
+      的同一版本只归一条会话落地」做成目录级共享表(`Folder.claims`)—— 规划 receive/conflict
+      前先按「路径 + 版本指纹」认领,同版本被别的会话认领(5 分钟保鲜)即跳过,杜绝两份中间态
+      各自 rename 造成的静默分叉。落地/中止/放弃/删除分支/会话拆除全部交还认领(`PeerClose`
+      与「同设备重连顶掉旧会话」两处都调 `release_claims`)。`in_flight_receives`(镜像提交
+      drain 闸的判据)随之改成「60 秒内续期过的认领数」,块响应到达即续期,慢链路不被误判停滞。
+      单测见 `daemon/ledger_test.mbt`(同版本只规划一份 / 拆除后立刻可接手 / 不同版本照常规划)。
 
 ## 中期(特色差异化)
 

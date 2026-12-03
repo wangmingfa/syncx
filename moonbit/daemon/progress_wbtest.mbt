@@ -13,6 +13,8 @@ fn prog_session() -> PeerSession {
     pending_full: false,
     pending_relayed: false,
     pending: Map([]),
+    claim_id: 1,
+    claims: Map([]),
     block_retries: Map([]),
     inflight_bytes: 0L,
     last_serve_ms: 0L,

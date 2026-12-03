@@ -17,7 +17,8 @@
 ///  - 断点续传中间态已移植(partial.mbt):块落 `<target>.syncx-tmp` + sidecar
 ///    位图,重连只请求缺的块;落地仍经 executor 现有「读回整份 → tmp → fsync →
 ///    rename」管线,大文件落地瞬间多一遍整读整写(Rust 是 tmp 直接 rename);
-///  - 认领台账(同设备多连接去重)未移植:每目录每设备至多一条会话;
+///  - 接收认领台账已移植(ledger.mbt):目录级「同路径同版本只落一份」;
+///    每目录每设备仍至多一条会话(同设备重连会顶掉旧会话并交还认领);
 ///  - 块重试 / 发送租约 / 限速窗口 / 延迟队列已移植(见 reliability.mbt);
 ///    放弃接收时保留断点续传中间态;尚未移植的是块重试的 30s 慢退避
 ///    (Rust 总计 23 次发送上限);
@@ -323,6 +324,10 @@ priv struct PeerSession {
   mut pending_relayed : Bool
   /// 在途接收:相对路径 → 状态。
   pending : Map[String, PendingReceive]
+  /// 本会话在目录认领台账里的身份(见 ledger.mbt):释放只摘自己的认领。
+  claim_id : Int32
+  /// 本会话当前持有的认领路径集(台账里属于别人的认领不在此列)。
+  claims : Map[String, Unit]
   /// 在途块请求的重试台账(块级独立计数;见 reliability.mbt)。
   block_retries : Map[String, PendingBlock]
   /// 发送窗口已占额度(wire 字节估算;`BlockSent` 回账释放)。
@@ -382,8 +387,10 @@ priv struct Folder {
   /// GIT_BADGE_TICKS 与 refresh_git_badges)。
   mut git_changes : Int32
   mut git_unpushed : Int32
-  /// remote_device_id → 会话(认领台账未移植:同设备至多一条连接,TODO)。
+  /// remote_device_id → 会话。
   peers : Map[String, PeerSession]
+  /// 接收认领台账:相对路径 → 认领(同目录多会话共享,见 ledger.mbt)。
+  claims : Map[String, ReceiveClaim]
   /// 目录级限速令牌桶(maxBandwidthKbps;None = 不限,对齐 Node)。
   mut limiter : RateLimiter?
   /// gitSync 模式(检测/镜像/中继三闸由 git_sync_plan 推导;见 git.mbt)。
@@ -522,6 +529,7 @@ fn make_folder(spec : FolderSpec) -> Folder raise IndexStoreError {
     git_changes: 0,
     git_unpushed: 0,
     peers: Map([]),
+    claims: Map([]),
     limiter: make_rate_limiter(spec.max_bandwidth_kbps),
     git_sync: spec.git_sync,
     git_watcher: { root: spec.root, mode: spec.git_sync, last_hash: None, },
@@ -1149,8 +1157,10 @@ async fn SessionActor::do_reconfigure(
 
 ///|
 /// 挂一条连接:建会话并发本机索引指纹(初始交换第一步)。
-/// 同设备重连:新会话顶掉旧会话(旧出站队列由创建方负责关闭)。
-fn SessionActor::do_peer_open(
+/// 同设备重连:新会话顶掉旧会话(旧出站队列由创建方负责关闭)。顶掉之前
+/// 旧会话必须把在途接收交代干净、把认领全部交还 —— 否则那批认领会把对方
+/// (以及同目录的其它会话)挡在保鲜期外,见 ledger.mbt。
+async fn SessionActor::do_peer_open(
   self : SessionActor,
   folder_id : String,
   device : String,
@@ -1160,6 +1170,15 @@ fn SessionActor::do_peer_open(
     Some(f) => f
     None => return
   }
+  match folder.peers.get(device) {
+    Some(old) => {
+      for _, item in old.pending {
+        item.store.abort(keep_partial=true)
+      }
+      release_claims(folder.claims, old)
+    }
+    None => ()
+  }
   let session : PeerSession = {
     remote_device_id: device,
     sink,
@@ -1167,6 +1186,8 @@ fn SessionActor::do_peer_open(
     pending_full: false,
     pending_relayed: false,
     pending: Map([]),
+    claim_id: next_claim_id(),
+    claims: Map([]),
     block_retries: Map([]),
     inflight_bytes: 0L,
     last_serve_ms: 0L,
@@ -1187,15 +1208,28 @@ fn SessionActor::do_peer_open(
 }
 
 ///|
-fn SessionActor::do_peer_close(
+/// 拆一条连接(对齐 Rust `Peer::release_claims`):在途中间态只关句柄不删
+/// 文件(同路径的重连接会按位图续传),认领全部交还 —— 死管线留着认领,活
+/// 连接对同一版本会一直跳到保鲜期过。
+async fn SessionActor::do_peer_close(
   self : SessionActor,
   folder_id : String,
   device : String,
 ) -> Unit {
   match self.folder_by_id(folder_id) {
-    Some(folder) => {
-      let _ = folder.peers.remove(device)
-    }
+    Some(folder) =>
+      match folder.peers.get(device) {
+        Some(session) => {
+          for _, item in session.pending {
+            item.store.abort(keep_partial=true)
+          }
+          session.pending.clear()
+          session.block_retries.clear()
+          release_claims(folder.claims, session)
+          let _ = folder.peers.remove(device)
+        }
+        None => ()
+      }
     None => ()
   }
 }
@@ -1277,7 +1311,7 @@ async fn SessionActor::do_poll_timeouts(
 ) -> Unit {
   for folder in self.folders {
     for _, session in folder.peers {
-      poll_block_retries(session, now)
+      poll_block_retries(folder.claims, session, now)
       decay_serve_lease(session, now)
       poll_initial_fallback(folder, session, now)
       self.pump_deferred(folder, session)
@@ -1653,6 +1687,7 @@ async fn SessionActor::execute_plan(
                   None => ()
                 }
                 purge_block_retries(session, path)
+                release_claim(folder.claims, session, path)
                 session.events.push({
                   path,
                   direction: "remote",
@@ -1677,7 +1712,11 @@ async fn SessionActor::execute_plan(
       Receive(..) =>
         match remote.get(path) {
           Some(remote_entry) =>
-            self.open_receive(folder, session, path, remote_entry, None, false)
+            // 单飞闸门:同目录另一条会话已在收这个版本就跳过(见 ledger.mbt)
+            // 单飞闸门:同目录另一条会话已在收这个版本就跳过(见 ledger.mbt)
+            if try_claim(folder.claims, session, remote_entry) {
+              self.open_receive(folder, session, path, remote_entry, None, false)
+            }
           None => ()
         }
       Conflict(..) =>
@@ -1719,6 +1758,12 @@ async fn SessionActor::resolve_conflict(
   relayed : Bool,
   sends : Array[@net.WireEntry],
 ) -> Unit {
+  // 冲突分支同样要过单飞闸门:同一版本可能正被另一条会话按普通接收/冲突
+  // 处理中,两边都拉块只会白传一遍、还可能各自落一份(见 ledger.mbt)。
+  // 下面每条出路都必须交代认领:拉块的交由 pending 持有,不拉块的当场交还。
+  if !try_claim(folder.claims, session, remote_entry) {
+    return
+  }
   // 本端是否真的改过:版本向量里带本机计数 > 0 才算;否则只是从别处
   // 同步来的陈旧副本,与中转来的并发版本不构成真冲突。
   let genuine_local_edit = match folder.local_index.get(path) {
@@ -1767,6 +1812,7 @@ async fn SessionActor::resolve_conflict(
       }
       None => ()
     }
+    release_claim(folder.claims, session, path) // 不拉块:认领当场交还
     return
   }
   // 策略判定:只介入「真正的双活内容并发」,任一侧是墓碑不判胜负。
@@ -1826,6 +1872,7 @@ async fn SessionActor::resolve_conflict(
                   direction="local",
                 ),
               )
+              release_claim(folder.claims, session, path) // 判本地胜:不拉块,认领交还
               handled = true
             }
             None => ()
@@ -1887,7 +1934,8 @@ fn plan_cdc(remote_entry : Entry, local_entry : Entry?) -> Bool {
 /// (空文件无块可请求,直接落地)。
 /// 块口径在规划时刻定下(plan_cdc):CDC 与定长的槽位数、期望哈希、指纹
 /// 全都不同,store 与后续校验统一按这次定下的口径走。
-/// 认领台账未移植:每目录每设备至多一条会话,不存在同设备去重(TODO)。
+/// 认领已在调用方完成(ledger.mbt try_claim):同目录另一条会话正在收同一
+/// 版本时调用方会直接跳过,不会走到这里。
 async fn SessionActor::open_receive(
   self : SessionActor,
   folder : Folder,
@@ -1916,6 +1964,8 @@ async fn SessionActor::open_receive(
   let store = PartialStore::begin(folder.executor.root, remote_entry, cdc) catch {
     e => {
       println("开启接收中间态失败(\{path}): \{@debug.to_string(e)}")
+      // 开不出句柄 = 这条接收已中止:认领当场交还,别把别的会话挡在保鲜期外
+      release_claim(folder.claims, session, path)
       return
     }
   }
@@ -2108,6 +2158,9 @@ async fn SessionActor::on_block_response(
     record_rate(session, 0L, data.length().to_int64(), now)
     self.traffic.add_received(data.length().to_int64())
   }
+  // 认领续期:健康的长传输靠它保住「在途」身份 —— 否则镜像提交的 drain
+  // 闸(60 秒口径)会把一份还在收的大文件当成停滞(见 ledger.mbt)
+  touch_claim(folder.claims, session, response.path, now_ms())
   if pending.store.is_full() {
     self.complete_receive(folder, session, response.path, pending)
   }
@@ -2131,6 +2184,7 @@ async fn SessionActor::complete_receive(
       println("读取接收中间态失败(\{path}): \{@debug.to_string(e)}")
       let _ = session.pending.remove(path)
       purge_block_retries(session, path)
+      release_claim(folder.claims, session, path)
       return
     }
   }
@@ -2194,6 +2248,7 @@ async fn SessionActor::complete_receive(
   }
   let _ = session.pending.remove(path)
   purge_block_retries(session, path)
+  release_claim(folder.claims, session, path)
 }
 
 // ==================== 供块 ====================
@@ -2483,11 +2538,9 @@ fn SessionActor::publish(self : SessionActor) -> Unit {
     }
     total_entries += counts.entries
     total_tombstones += counts.tombstones
-    // 在途接收总数:各会话认领台账的大小之和(镜像提交 drain 闸的判据)
-    let mut in_flight = 0
-    for _, session in folder.peers {
-      in_flight += session.pending.length()
-    }
+    // 在途接收总数:目录认领台账里仍新鲜的认领数(镜像提交 drain 闸的判据;
+    // 口径对齐 Node —— 用台账而不是各会话的 pending 表,见 ledger.mbt)
+    let in_flight = fresh_claim_count(folder.claims, now_ms())
     folders.push({
       id: folder.id,
       path: folder.root,

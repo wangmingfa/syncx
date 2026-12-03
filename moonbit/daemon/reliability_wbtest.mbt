@@ -13,6 +13,8 @@ fn wb_session() -> PeerSession {
     pending_full: false,
     pending_relayed: false,
     pending: Map([]),
+    claim_id: 1,
+    claims: Map([]),
     block_retries: Map([]),
     inflight_bytes: 0L,
     last_serve_ms: 0L,
@@ -156,13 +158,13 @@ async test "reliability: 块请求超时重发,达上限后停止" {
   let mut now = 1000L
   for _ in [1, 2, 3] {
     now += BLOCK_REQUEST_TIMEOUT_MS
-    poll_block_retries(session, now)
+    poll_block_retries(Map([]), session, now)
     // 每次重发都会入出站队列,并记一条 block_retry 事件
     let frame : Outbound? = session.sink.try_get() catch { _ => None }
     assert_true(frame is Some(_))
   }
   now += BLOCK_REQUEST_TIMEOUT_MS
-  poll_block_retries(session, now)
+  poll_block_retries(Map([]), session, now)
   // 放弃后:台账与在途接收出清、队列里再无新请求、事件里是 3 重发 + 1 放弃
   assert_eq(session.block_retries.length(), 0)
   assert_eq(session.pending.length(), 0)
@@ -182,7 +184,7 @@ async test "reliability: 块请求超时重发,达上限后停止" {
   assert_eq(giveups, 1)
   // 再快进也不再有任何动作
   now += BLOCK_REQUEST_TIMEOUT_MS
-  poll_block_retries(session, now)
+  poll_block_retries(Map([]), session, now)
   let drained_again : Outbound? = session.sink.try_get() catch { _ => None }
   assert_true(drained_again is None)
   assert_eq(session.events.length(), 4)

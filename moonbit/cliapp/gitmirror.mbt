@@ -44,8 +44,10 @@ pub const GIT_AUTO_COMMIT_RETRY_MS : Int64 = 60000L
 ///|
 /// 「交换未落定 / 来源会话不在」类挡法的封顶 ms(Node INITIAL_CATCH_UP_MAX_MS
 /// 与认领保鲜期 CLAIM_IDLE_MAX_MS 的收窄合并):这类挡法没有自愈时钟,不封顶
-/// 可能无限期悬着;MoonBit 的在途接收计数也无新鲜度标记,统一 60s 强推 ——
-/// 60 秒纹丝不动的在途块等同死认领,照旧提交并告警(保留活性优先于等待终局)。
+/// 可能无限期悬着,统一 60s 强推。
+/// 在途接收那一类挡法自带保鲜期(daemon/ledger.mbt 的 CLAIM_IDLE_MAX_MS ——
+/// 60 秒没续期的认领根本不计入 in_flight),所以到点强推实际上只兜
+/// 「交换未落定 / 来源会话不在」这两种没有自愈时钟的情形。
 pub const GIT_DRAIN_CAP_MS : Int64 = 60000L
 
 ///|
@@ -128,7 +130,8 @@ pub(all) struct DrainGate {
 
 ///|
 /// 判定依据(照 Node flushPendingGitNotify 的三类挡因,收窄为两类):
-///   - in_flight > 0:该目录仍有在途接收(各会话 pending 之和)——内容还没
+///   - in_flight > 0:该目录仍有在途接收(台账里仍新鲜的认领数,见
+///     daemon/ledger.mbt)——内容还没
 ///     拉齐,此刻提交定格的是半套文件;
 ///   - source_away:通知来源那一跳的会话已不在 —— 内容可能停在半途且没人
 ///     观察,等它重连续上。
