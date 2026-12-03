@@ -60,7 +60,7 @@ export interface FolderInfo {
   /** 被标记为「不可信」的设备 id 列表:对这些设备只发密文视图,永不回源明文。 */
   e2eUntrusted?: string[];
   /** 盘快满:后端已整轮拦下入向接收,等空间恢复自动重放(仅在真值时下发)。
-   *  MoonBit 后端目前只上线这个状态位,目录卡错误横幅(folderErrors)尚未接线。 */
+   *  同一状态另会以 `folderErrors` 里的 `disk-space` 条目给出可读文案(目录卡横幅)。 */
   diskBlocked?: boolean;
 }
 

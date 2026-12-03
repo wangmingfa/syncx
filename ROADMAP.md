@@ -95,11 +95,11 @@
       (扣掉被覆盖本地文件的释放体积与盘上已收的中间态,后者只读 manifest 位图)。`execute_plan`
       规划后判一次,不足就整轮跳过 receive/conflict(删除与外推照常),那轮索引原文挂在会话上;
       扫描心跳复检空间恢复后 `retry_disk_blocked` 原样重放,仍不足则继续等。量不到盘 = 放行。
-      遗留:目录卡错误横幅(`folderErrors`)未接,拦下只记日志 + `/api/status` 带 `diskBlocked: true`;
-      按需同步占位未接线,故无「按需 receive 不占盘」的排除项。Rust 侧判定逻辑本来就在
+      目录卡错误横幅已接(`folderErrors` 的 `disk-space` 条目,文案与 Node 逐字一致,`/api/status`
+      同时带 `diskBlocked: true`);按需同步占位未接线,故无「按需 receive 不占盘」的排除项。Rust 侧判定逻辑本来就在
       (`Peer::on_peer_index` 的 `check_disk_space` 钩子 + `disk_blocked` 重放),2026-12-03 补的是装配
       与暴露面:钩子接 `daemon/diskguard.rs` 的 `statvfs` 量盘(量不到 = 放行,Windows 目标即此路径)、
-      扫描尾 `retry_disk_blocked`、目录级状态按各连接汇总成 `folderErrors` 的 `disk-blocked` 横幅。
+      扫描尾 `retry_disk_blocked`、目录级状态按各连接汇总成 `folderErrors` 的 `disk-space` 横幅(文案与 Node 逐字一致)。
       测试:`diskguard` 三例 + 两条集成用例(1 PiB 宣告零块请求 / 体积回落后放行并真的开始收)。
 - [x] **中转转发**(2026-12-03 补齐 MoonBit,三端齐,ADR-0014):`daemon/relay.mbt` 把一条会话
       落地的条目以 `delta + relayed=true` 转给同目录其它会话(排除来源端),应用对端墓碑也转 ——

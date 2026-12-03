@@ -340,6 +340,11 @@ pub(all) enum ConflictPolicy {
   NewestWins
 }
 
+pub(all) struct DiskBlockedInfo {
+  needed : Int64
+  ts : Int64
+}
+
 pub(all) struct DriftFinding {
   kind : String
   path : String
@@ -423,7 +428,7 @@ pub(all) struct FolderStatus {
   git_changes : Int32
   git_unpushed : Int32
   in_flight_receives : Int32
-  disk_blocked : Bool
+  disk_blocked : DiskBlockedInfo?
 }
 
 pub(all) struct FsWatchFolder {

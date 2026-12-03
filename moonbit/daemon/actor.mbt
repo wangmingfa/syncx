@@ -178,6 +178,17 @@ pub(all) struct SyncEventRecord {
 }
 
 ///|
+/// 磁盘守卫拦下入向接收时的证据(对应 Node 的 `folder.diskBlocked` +
+/// `folderErrors` 里那条 `disk-space`)。
+pub(all) struct DiskBlockedInfo {
+  /// 拦下时这一轮入向的净需字节(横幅文案里的「准备接收约 N MB」)。
+  needed : Int64
+  /// 最近一次确认「仍不足」的时刻(epoch ms)。每轮复检都会刷新 —— 只记首次
+  /// 时刻会让横幅一直显示成很久以前,而守卫其实刚刚又确认过一次。
+  ts : Int64
+}
+
+///|
 /// 单个共享目录的只读状态快照。
 pub(all) struct FolderStatus {
   id : String
@@ -198,8 +209,8 @@ pub(all) struct FolderStatus {
   /// 的等价物 —— 块未拉齐时通知先挂着,不把半套文件定格成提交)。
   in_flight_receives : Int32
   /// 磁盘守卫正拦着入向接收(盘快满了;见 diskguard.mbt)。空间恢复后由扫描
-  /// 心跳自动复检并重放被拦下的那轮。
-  disk_blocked : Bool
+  /// 心跳自动复检并重放被拦下的那轮。None = 没拦。
+  disk_blocked : DiskBlockedInfo?
 }
 
 ///|
@@ -430,7 +441,7 @@ priv struct Folder {
   mut baseline_pending : Bool
   /// 磁盘守卫此刻是否拦着入向接收(见 diskguard.mbt)。解除由扫描心跳复检
   /// 完成:空间恢复 → 清标志 → 重放各会话被拦下的那轮索引。
-  mut disk_blocked : Bool
+  mut disk_blocked : DiskBlockedInfo?
   /// drift 哨兵对端轮(检查 A:宣告 vs 宣告)的节流状态。同一目录所有会话共用
   /// 一份 —— 各记各的会把一次分叉按连接报两遍,而轮次归零等于抽样槽位永远不
   /// 轮换(Node `driftState` 同理)。
@@ -579,7 +590,7 @@ fn make_folder(spec : FolderSpec) -> Folder raise IndexStoreError {
     schedule: spec.schedule,
     full_index_sent: Map([]),
     baseline_pending: local_index.is_empty(),
-    disk_blocked: false,
+    disk_blocked: None,
     drift_round: 0,
     drift_last_at: 0L,
     local_audit_round: 0,
@@ -1001,8 +1012,8 @@ async fn SessionActor::do_scan(
   // 磁盘守卫复检(与 Node 扫描心跳里的 `if (folder.diskBlocked) checkFolderDiskSpace(folder, 0)`
   // 同一时机):扫描本来就在周期跑,顺手问一次盘;恢复了就清标志并重放各会话
   // 被拦下的那轮索引。扫描被暂停/时段挡住时不复检 —— 数据面本来就停着。
-  if folder.disk_blocked && disk_allows(free_bytes_at(folder.root), 0L) {
-    folder.disk_blocked = false
+  if folder.disk_blocked is Some(_) && disk_allows(free_bytes_at(folder.root), 0L) {
+    folder.disk_blocked = None
     @log.info("磁盘空间已恢复,继续接收 {Folder}", [Json::string(folder.id)])
     self.retry_disk_blocked(folder)
   }
@@ -2027,9 +2038,14 @@ async fn SessionActor::execute_plan(
       full,
       relayed,
     })
-    // 横幅只在状态迁移时记一次:每轮索引与扫描心跳都会复检,每次都记就是刷屏
-    if !folder.disk_blocked {
-      folder.disk_blocked = true
+    // 横幅只在状态迁移时记一次:每轮索引与扫描心跳都会复检,每次都记就是刷屏;
+    // 已在拦时只刷新时间戳,让横幅的「最近一次确认」不显旧(Node 同口径)。
+    let first = match folder.disk_blocked {
+      None => true
+      Some(_) => false
+    }
+    folder.disk_blocked = Some({ needed: needed, ts: now_ms() })
+    if first {
       @log.warn("磁盘空间不足,暂缓接收 {Folder}:需 {Needed} 字节,可用 {Free}", [
         Json::string(folder.id),
         Json::string(needed.to_string()),
@@ -2044,7 +2060,7 @@ async fn SessionActor::execute_plan(
   } else {
     // 本轮放行:清掉积压,避免重连/新改动后旧索引被重复重放
     session.disk_blocked_round = None
-    folder.disk_blocked = false
+    folder.disk_blocked = None
   }
   let sends : Array[@net.WireEntry] = []
   // 中转只对增量轮次开放(见 relay.mbt):全量交换本来就带全量版本,再转一遍

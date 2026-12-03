@@ -302,7 +302,8 @@ pub struct Peer {
     deferred: Vec<WireBlockRequest>,
     deferred_keys: HashSet<String>,
     /// 磁盘守卫积压:被拦下的那轮索引,空间恢复后原样重放。
-    disk_blocked: Option<(Vec<StoredEntry>, IndexMode, bool)>,
+    /// 末位是那轮的净需字节 —— 目录卡横幅要按它报「准备接收约 N MB」。
+    disk_blocked: Option<(Vec<StoredEntry>, IndexMode, bool, u64)>,
     /// 初始索引交换的兜底截止时刻。
     initial_fallback_deadline: Option<i64>,
     initial_settled: bool,
@@ -565,7 +566,7 @@ impl Peer {
             }
             if needed > 0 && !check(needed) {
                 disk_skips_receive = true;
-                self.disk_blocked = Some((self.snapshot_entries(), mode, relayed));
+                self.disk_blocked = Some((self.snapshot_entries(), mode, relayed, needed));
             } else {
                 self.disk_blocked = None;
             }
@@ -1502,7 +1503,7 @@ impl Peer {
 
     /// 磁盘守卫放行后重放被拦下的那轮索引。
     pub fn retry_disk_blocked(&mut self) -> Vec<crate::drift::DriftPair> {
-        let Some((entries, mode, relayed)) = self.disk_blocked.take() else {
+        let Some((entries, mode, relayed, _)) = self.disk_blocked.take() else {
             return Vec::new();
         };
         let wire: Vec<WireEntry> = entries
@@ -1515,6 +1516,11 @@ impl Peer {
     /// 这条连接是否因磁盘空间不足暂停了接收(状态快照用)。
     pub fn disk_blocked(&self) -> bool {
         self.disk_blocked.is_some()
+    }
+
+    /// 被拦那轮的净需字节(目录卡横幅文案用)。没拦 = `None`。
+    pub fn disk_blocked_needed(&self) -> Option<u64> {
+        self.disk_blocked.as_ref().map(|(_, _, _, needed)| *needed)
     }
 
     /// 「优先同步」:用户点名某在传文件插队。

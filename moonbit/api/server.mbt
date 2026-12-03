@@ -299,6 +299,38 @@ pub fn device_infos_json(config : @core.Config) -> Array[Json] {
 }
 
 ///|
+/// 磁盘守卫横幅文案。与 Node `checkFolderDiskSpace` 同一句话(含半角标点):
+/// 三端共用一个目录卡,措辞不同会让人以为是两回事。字节折成 MB 向上取整,
+/// 最少报 1 MB(净需很小时写「约 0 MB」没有意义)。
+fn disk_blocked_message(needed : Int64) -> String {
+  let mb = if needed <= 0L {
+    1L
+  } else {
+    (needed + 1048575L) / 1048576L
+  }
+  "磁盘空间不足:准备接收约 " +
+  mb.to_string() +
+  " MB,低于保留水位,已暂停入向同步;释放空间后自动恢复(出向与删除不受影响)"
+}
+
+///|
+/// 一条目录级错误(磁盘守卫):与 Node `folderErrors` 的元素同形
+/// `{ folder, message, ts, kind }`。没被拦时返回 None。
+fn folder_error_json(folder : @daemon.FolderStatus) -> Json? {
+  match folder.disk_blocked {
+    Some(info) => {
+      let err : Map[String, Json] = Map([])
+      err.set("folder", Json::string(folder.id))
+      err.set("message", Json::string(disk_blocked_message(info.needed)))
+      err.set("ts", Json::number(info.ts.to_double()))
+      err.set("kind", Json::string("disk-space"))
+      Some(Json::object(err))
+    }
+    None => None
+  }
+}
+
+///|
 pub fn status_json(options : ApiOptions) -> Json {
   let map : Map[String, Json] = Map([])
   map.set("deviceId", Json::string(options.device_id))
@@ -387,10 +419,9 @@ pub fn status_json(options : ApiOptions) -> Json {
         // 前端 FolderInfo.devices 是必填数组(目录卡 folderActions 直接 .length),
         // 对端清单尚未接入 actor 统计,先缺省空数组
         item.set("devices", Json::array([]))
-        // 磁盘守卫拦着入向接收(盘快满,见 daemon/diskguard.mbt):只在真值时
-        // 上线,常态轮次不添噪声。前端的目录卡错误横幅走的是 folderErrors,
-        // 那条通道尚未接入,这里先给状态位。
-        if folder.disk_blocked {
+        // 磁盘守卫拦着入向接收(盘快满,见 daemon/diskguard.mbt):状态位与
+        // 目录卡红色横幅(folderErrors)同源,文案在 folder_error_json 里。
+        if folder.disk_blocked is Some(_) {
           item.set("diskBlocked", Json::boolean(true))
         }
         folders.push(Json::object(item))
@@ -399,6 +430,15 @@ pub fn status_json(options : ApiOptions) -> Json {
       }
       map.set("folders", Json::array(folders))
       map.set("conflictCounts", Json::object(conflicts))
+      // 目录级错误:守卫拦下的目录各一条,走进前端目录卡的红色横幅
+      let folder_errors : Array[Json] = []
+      for folder in snapshot.folders {
+        match folder_error_json(folder) {
+          Some(err) => folder_errors.push(err)
+          None => ()
+        }
+      }
+      map.set("folderErrors", Json::array(folder_errors))
       // 目录卡 git 徽标(键 = 目录 id,只上非零项,对齐前端 gitChangeCounts/
       // gitUnpushedCounts;daemon 侧独立循环每 30s 现查,与扫描/暂停/时段解耦)
       let git_changes : Map[String, Json] = Map([])

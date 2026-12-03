@@ -39,10 +39,15 @@ async test "actor: 盘装不下就整轮拦下接收,改小后自动恢复" {
       ),
     )
     let _ = handle.send(@daemon.Cmd::ApplyPlan("f1"))
-    // 一条块请求都不该发出(不写半截文件),状态标上「盘快满」
+    // 一条块请求都不该发出(不写半截文件),状态标上「盘快满」并带住证据
     assert_true(actor_try_peek(sink) is None)
     let snap = handle.sync_snapshot()
-    assert_true(snap.folders[0].disk_blocked)
+    let info = match snap.folders[0].disk_blocked {
+      Some(info) => info
+      None => fail("磁盘守卫应拦下整轮接收")
+    }
+    assert_true(info.needed > 0L)
+    assert_true(info.ts > 0L)
     // 对端改小成真正 8 字节的内容:需求 8 字节 < 水位 → 恢复接收
     let small : Array[@net.WireEntry] = [
       actor_wire_entry("huge.bin", "12345678", [("dev-b", 2L)]),
@@ -56,7 +61,10 @@ async test "actor: 盘装不下就整轮拦下接收,改小后自动恢复" {
     )
     let _ = handle.send(@daemon.Cmd::ApplyPlan("f1"))
     let snap = handle.sync_snapshot()
-    assert_false(snap.folders[0].disk_blocked)
+    assert_false(match snap.folders[0].disk_blocked {
+      Some(_) => true
+      None => false
+    })
     let request = match sink.get() {
       BlockRequest(req) => req
       _ => fail("恢复后应发出块请求")

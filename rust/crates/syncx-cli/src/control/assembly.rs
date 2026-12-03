@@ -589,7 +589,7 @@ pub fn get_status(runtime_ops: &RuntimeOps, extras: &Extras) -> Value {
                 folder: folder.id.clone(),
                 message: message.clone(),
                 ts: now_ms,
-                kind: Some("disk-blocked".to_string()),
+                kind: Some("disk-space".to_string()),
             })
         })
         .collect();

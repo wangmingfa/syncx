@@ -715,6 +715,21 @@ pub struct FolderDrain {
     pub initial_outcome: Option<&'static str>,
 }
 
+/// 磁盘守卫的目录卡横幅文案。与 Node `checkFolderDiskSpace` 同一句话(含半角
+/// 标点):三端共用一个目录卡,换了后端不该换说法。字节折成 MB 向上取整,
+/// 最少报 1 MB(净需很小时写「约 0 MB」没有意义)。
+pub(crate) fn disk_blocked_message(needed: u64) -> String {
+    let mb = if needed == 0 {
+        1
+    } else {
+        needed.div_ceil(1024 * 1024)
+    };
+    format!(
+        "磁盘空间不足:准备接收约 {mb} MB,低于保留水位,已暂停入向同步;\
+         释放空间后自动恢复(出向与删除不受影响)"
+    )
+}
+
 /// 只读状态快照。上层(HTTP / 状态推送)读它,不必与 actor 抢锁。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StatusSnapshot {
@@ -1111,13 +1126,14 @@ impl SessionActor {
             total_entries += counts.entries;
             total_tombstones += counts.tombstones;
             // 守卫是**每条连接**各自挂的(拦下的是那条连接这一轮索引);目录级只看
-            // 有没有任一条在拦。理由文案进 `/api/status` 的 folderErrors。
+            // 有没有任一条在拦,按那轮的净需字节报出「准备接收约 N MB」。文案与
+            // Node 逐字一致 —— 三端共用一个目录卡,措辞不同会让人以为是两回事。
             folder.disk_blocked = folder
                 .peers
                 .iter()
                 .flatten()
-                .any(Peer::disk_blocked)
-                .then(|| "磁盘空间不足，接收已暂停".to_string());
+                .find_map(Peer::disk_blocked_needed)
+                .map(disk_blocked_message);
             folders.push(FolderStatus {
                 id: folder.id.clone(),
                 path: folder.root.display().to_string(),
@@ -1319,6 +1335,16 @@ mod tests {
     //! 排除来源设备;full 交换与只收模式不中转。
 
     use super::*;
+
+    #[test]
+    fn disk_blocked_message_matches_node_wording() {
+        // 3 MiB + 1 字节 → 4 MB(向上取整;四舍五入会少报,用户按它腾空间)
+        let text = disk_blocked_message(3 * 1024 * 1024 + 1);
+        assert!(text.contains("准备接收约 4 MB"), "{text}");
+        assert!(text.contains("已暂停入向同步"), "{text}");
+        assert!(text.contains("(出向与删除不受影响)"), "{text}");
+        assert!(disk_blocked_message(0).contains("约 1 MB"));
+    }
 
     struct TempDir(std::path::PathBuf);
 
