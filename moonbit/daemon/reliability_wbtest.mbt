@@ -26,6 +26,7 @@ fn wb_session() -> PeerSession {
     rate_samples: [],
     events: [],
     disk_blocked_round: None,
+    relay_pending: [],
   }
 }
 
@@ -152,6 +153,7 @@ async test "reliability: 块请求超时重发,达上限后停止" {
     local_entry: None,
     store,
     started_at: 0,
+    relay: false,
   })
   let request = wb_request("file.txt")
   track_block_request(session, request, 1000)

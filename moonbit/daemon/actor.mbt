@@ -312,6 +312,10 @@ priv struct PendingReceive {
   /// 规划出这条接收的时刻:落盘时用它算同步耗时(只有真有传输起止的记录
   /// 才带 durationMs,本机扫描的改动没有)。
   started_at : Int64
+  /// 落地后是否要把索引转发给兄弟端(中转,ADR-0014)。全量交换轮次不转
+  /// (它本来就带全量版本,转一遍是重连时的无谓突发),接收模式也不转
+  /// (它的契约就是不往外推索引帧)。
+  relay : Bool
 }
 
 ///|
@@ -357,6 +361,9 @@ priv struct PeerSession {
   /// 磁盘守卫拦下的那轮索引(原文 + full/relayed):空间恢复后原样重放。
   /// 不能只等对端下一轮增量 —— 对端没有新改动就不会再发,接收会无限期停摆。
   mut disk_blocked_round : DiskBlockedRound?
+  /// 待中转的条目(中转,ADR-0014):本会话落地 / 应用对端墓碑时攒进来,
+  /// 一条命令处理完由 flush_relay 发给同目录的其它会话(见 relay.mbt)。
+  relay_pending : Array[@net.WireEntry]
 }
 
 ///|
@@ -740,6 +747,8 @@ pub async fn SessionActor::run(self : SessionActor) -> Unit {
     self.publish()
     // 同步历史按命令攒批:一条命令处理完落盘一次(见 history.mbt)。
     self.flush_history()
+    // 中转同样按命令攒批:这条命令里落地 / 应用墓碑的条目一次性转给兄弟端
+    self.flush_relay()
   }
   // 通知所有发送端:actor 已退出(此后 send 返回 false)
   self.rx.close(clear=true)
@@ -1227,6 +1236,7 @@ async fn SessionActor::do_peer_open(
     rate_samples: [],
     events: [],
     disk_blocked_round: None,
+    relay_pending: [],
   }
   folder.peers.set(device, session)
   let fingerprint = index_fingerprint(local_entries(folder))
@@ -1294,6 +1304,18 @@ fn SessionActor::record_history(
     return // 未接历史(单测里的裸 actor):整条路径空转
   }
   self.history_pending.push(rec)
+}
+
+///|
+/// 中转收尾:把各会话攒下的待转发条目发出去(一条命令一次,见 relay.mbt)。
+/// 攒批而不是落地即发:一次块响应批次常常落地好几个文件,逐个发帧会让
+/// 兄弟端为一两个条目反复走一遍规划。
+fn SessionActor::flush_relay(self : SessionActor) -> Unit {
+  for folder in self.folders {
+    for _, session in folder.peers {
+      relay_landed(folder, session)
+    }
+  }
 }
 
 ///|
@@ -1724,6 +1746,9 @@ async fn SessionActor::execute_plan(
     folder.disk_blocked = false
   }
   let sends : Array[@net.WireEntry] = []
+  // 中转只对增量轮次开放(见 relay.mbt):全量交换本来就带全量版本,再转一遍
+  // 只是重连时的突发;接收模式的契约就是不往外推索引帧。
+  let relay = !full && !folder.receive_only
   for action in actions {
     let path = action.path()
     if is_paused_path(folder, path) {
@@ -1798,6 +1823,14 @@ async fn SessionActor::execute_plan(
                     device_id=Some(session.remote_device_id),
                   ),
                 )
+                // 应用对端墓碑也要中转(ADR-0014):否则 hub 应用了删除,兄弟端
+                // 在增量通道上永远学不到这条墓碑(本端扫描不会再为它生成事件),
+                // 文件在兄弟端残留到下次 full 交换(重连)才被补删 —— 三端拓扑下
+                // 「编辑器 tmp 中间文件」在叶子端长期残留就是这个形态。
+                // 接收端走同一套 plan:并发真改动仍按 conflict 保留冲突副本。
+                if !full && !folder.receive_only {
+                  session.relay_pending.push(wire_of(tomb))
+                }
               }
               None => ()
             }
@@ -1809,7 +1842,9 @@ async fn SessionActor::execute_plan(
           Some(remote_entry) =>
             // 单飞闸门:同目录另一条会话已在收这个版本就跳过(见 ledger.mbt)
             if try_claim(folder.claims, session, remote_entry) {
-              self.open_receive(folder, session, path, remote_entry, None, false)
+              self.open_receive(
+                folder, session, path, remote_entry, None, false, relay,
+              )
             }
           None => ()
         }
@@ -1817,7 +1852,7 @@ async fn SessionActor::execute_plan(
         match remote.get(path) {
           Some(remote_entry) =>
             self.resolve_conflict(
-              folder, session, path, remote_entry, relayed, sends,
+              folder, session, path, remote_entry, relayed, sends, relay,
             )
           None => ()
         }
@@ -1851,6 +1886,7 @@ async fn SessionActor::resolve_conflict(
   remote_entry : Entry,
   relayed : Bool,
   sends : Array[@net.WireEntry],
+  relay : Bool,
 ) -> Unit {
   // 冲突分支同样要过单飞闸门:同一版本可能正被另一条会话按普通接收/冲突
   // 处理中,两边都拉块只会白传一遍、还可能各自落一份(见 ledger.mbt)。
@@ -1869,7 +1905,7 @@ async fn SessionActor::resolve_conflict(
     None => false
   }
   if folder.receive_only || (relayed && !genuine_local_edit) {
-    self.open_receive(folder, session, path, remote_entry, None, false)
+    self.open_receive(folder, session, path, remote_entry, None, false, relay)
     return
   }
   let local_stored = folder.local_index.get(path)
@@ -1941,6 +1977,7 @@ async fn SessionActor::resolve_conflict(
                 remote_entry,
                 None,
                 false,
+                relay,
               )
               handled = true
             }
@@ -1977,7 +2014,9 @@ async fn SessionActor::resolve_conflict(
   }
   // KeepBoth(或策略判不出胜负):拉回远端内容,本地留冲突副本
   if !handled {
-    self.open_receive(folder, session, path, remote_entry, local_stored, true)
+    self.open_receive(
+      folder, session, path, remote_entry, local_stored, true, relay,
+    )
   }
 }
 
@@ -2038,6 +2077,7 @@ async fn SessionActor::open_receive(
   remote_entry : Entry,
   local_entry : Entry?,
   is_conflict : Bool,
+  relay : Bool,
 ) -> Unit {
   // 同路径旧接收(重规划 / 重连):先把未交代的块交代干净(保留中间态),
   // 再开新句柄 —— 否则旧句柄未 commit 的块进度会被新位图覆盖丢失。
@@ -2069,6 +2109,7 @@ async fn SessionActor::open_receive(
     local_entry,
     store,
     started_at: now_ms(),
+    relay,
   }
   if remote_entry.blocks.length() == 0 {
     // 空文件:无块可请求,立即落地(否则「新建空文件」永远不出现)
@@ -2313,9 +2354,19 @@ async fn SessionActor::complete_receive(
         }
     }
     // 回读索引库:apply_file / apply_conflict 已把落地后的 mtime 写进条目
-    match folder.index.get_entry(path) {
+    let landed_entry : Entry? = folder.index.get_entry(path)
+    match landed_entry {
       Some(landed) => folder.local_index.set(path, landed)
       None => ()
+    }
+    // 中转(ADR-0014):落地即攒一条转发,由本轮命令收尾时 flush_relay 发给
+    // 兄弟端。用回读到的条目(带落地后的 mtime/合并版本),不是对端原文 ——
+    // 兄弟端按它跟自己比版本,内容与版本都对得上。
+    if pending.relay {
+      match landed_entry {
+        Some(landed) => session.relay_pending.push(wire_of(landed))
+        None => ()
+      }
     }
     let action = if is_new { "add" } else { "update" }
     session.events.push({ path, direction: "remote", action, })

@@ -26,6 +26,7 @@ fn prog_session() -> PeerSession {
     rate_samples: [],
     events: [],
     disk_blocked_round: None,
+    relay_pending: [],
   }
 }
 
@@ -71,6 +72,7 @@ async test "progress: pending/receiving 计数,接收行问句柄" {
     local_entry: None,
     store,
     started_at: 0,
+    relay: false,
   })
   let item = aggregate_sync_progress("f1", session, now_ms())
   assert_eq(item.folder, "f1")
@@ -172,6 +174,7 @@ async test "progress: 收发两方向同行呈现,零计数由上层过滤" {
     local_entry: None,
     store,
     started_at: 0,
+    relay: false,
   })
   mark_served(session, "b.txt", 0L, 40L, 100L, 70_000L)
   let item = aggregate_sync_progress("f1", session, 70_001L)

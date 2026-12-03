@@ -47,6 +47,7 @@ async fn actor_make_spec(
   root : String,
   kbps~ : Int32? = None,
   ignore_lines~ : Array[String] = [],
+  receive_only~ : Bool = false,
 ) -> @daemon.FolderSpec {
   let state = "\{root}-state"
   @fs.mkdir(state, recursive=true, allow_exist=true)
@@ -63,7 +64,7 @@ async fn actor_make_spec(
     versions_per_path: None,
     rules: @core.IgnoreRuleset::from_lines(ignore_lines),
     rules_lines: ignore_lines,
-    receive_only: false,
+    receive_only,
     conflict_policy: @daemon.ConflictPolicy::KeepBoth,
     paused: false,
     paused_files: [],

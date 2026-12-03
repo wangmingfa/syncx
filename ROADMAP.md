@@ -98,6 +98,13 @@
       遗留:目录卡错误横幅(`folderErrors`)未接,拦下只记日志 + `/api/status` 带 `diskBlocked: true`;
       按需同步占位未接线,故无「按需 receive 不占盘」的排除项。顺带订正 README:Rust 的
       `check_disk_space` 装配时恒为 `None`,同步接收这条路上本来就没有判定(直发收件是另一套)。
+- [x] **中转转发**(2026-12-03 补齐 MoonBit,三端齐,ADR-0014):`daemon/relay.mbt` 把一条会话
+      落地的条目以 `delta + relayed=true` 转给同目录其它会话(排除来源端),应用对端墓碑也转 ——
+      否则 hub 应用删除后兄弟端要等重连做 full 才补删。只在 `!full && !receive_only` 时转;
+      一条命令收尾 `flush_relay` 发一帧(与历史攒批同节拍)。**与 Node 的刻意差异**:Node 在
+      `openPending` 时就转(靠 23 次块重试覆盖「对端还没落地」的空窗),MoonBit 的块重试只有
+      3 次 / 15 秒,提前转会令兄弟端耗尽重试放弃整条接收 —— 所以等真正落地后再转,链路串行
+      但每条转发都立刻供得出内容。测试 `daemon/relay_test.mbt` 四例。
 
 ## 中期(特色差异化)
 
