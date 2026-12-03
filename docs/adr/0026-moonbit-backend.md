@@ -132,7 +132,7 @@ MoonBit 三个 Release 资产永远同版本号,tag(`v*`)一次触发三条 work
 - **中转(ADR-0014 relay)**:`relayed` 字段已在 wire 里(未知字段照旧忽略),但没有「落地后再转发给同目录其它对端」那一层。
 - **磁盘空间守卫**:接收前预估本轮净需求、不够就整轮拦下并等空间恢复重放。
 - **认领台账**:同设备多连接的接收单飞去重(ADR「双落地静默分叉修复」的接收侧那半)。当前每目录每设备至多一条会话,所以碰不到,但这与 Node/Rust 的口径不一致(见 `daemon/actor.mbt` 文件头与 1758 行的 TODO)。
-- **`syncx.pid` 单实例互斥、信号优雅退出**:`cliapp/entry.mbt` 里仍是 TODO(信号依赖 `moonbitlang/async/signal`,尚未接线)。
+- ~~**`syncx.pid` 单实例互斥、信号优雅退出**~~ **2026-12-03 已落地**:`cliapp/pid.mbt` 复用与 Node/Rust 同一份 `<configDir>/syncx.pid`(字段 `pid` / `controlPort` / `backend` / `version` 逐字一致),判定口径照 ADR-0025 §1(缺失/损坏/进程已退 = 陈旧锁)。与另两端**有意不同的一点**:MoonBit 在打开索引库**之前**做抢占式预检,Node/Rust 仍只在控制端口 bind 失败时报出占用者 —— 因为 MoonBit 的 `@api.serve` 在 bind 失败时只打印一行就返回,不预检就会「静默退出码 0」,既没互斥也没报错。信号走 `moonbitlang/async` 的**全局取消信号**(默认含 SIGINT/SIGTERM/SIGHUP):`@async.handle_cancellation` 接住取消,`protect_from_cancel` 里做收尾(投 `Cmd::Shutdown` 让 actor 结算最后一轮 → 等 200ms → 撤 pid 文件),再显式 `_exit(0)`;`POST /api/shutdown` 由常驻任务组跑同一段收尾(原来直接 `c_exit(0)`,历史攒批与 pid 文件都会丢)。顺带补了同步的主机端口预检(`cliapp/port_probe.c`,用 `connect` 而非 `bind`):moonbitlang/async 0.22.5 在 bind 失败时会丢掉 worker 任务的唤醒,进程静默挂住 —— 预检把它变成一条可读错误 + 退出码 1。
 
 **2026-11-26 复核:原先列在「尚未落地」但已经做掉的** —— 留档以免后人按旧清单重复排查:
 

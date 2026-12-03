@@ -9,7 +9,11 @@
 ///   3. 首次运行写出默认配置(供后续热重载/另一后端读取);
 ///   4. 加载/生成设备身份(device.key)与控制令牌(control.token);
 ///   5. 起 actor(索引/扫描/执行)、PeerServer(数据面)、控制 API、mDNS 广播;
-///   6. 常驻运行。信号退出尚未接线(TODO:moonbitlang/async/signal)。
+///   6. 常驻运行;SIGINT/SIGTERM 走 `@async` 的全局取消信号 → 同一条收尾路径
+///      (停 actor、等它结算、撤 pid 文件),见 `graceful_shutdown`。
+///
+/// 启动前还要过一道 `syncx.pid` 单实例互斥(见 pid.mbt):同一数据目录同时只
+/// 允许一个后端,否则两边会各自写索引库。
 
 ///|
 /// status 数据面镜像的拉取节拍(ms):后台任务每秒经 Cmd 与 actor 往返一次
@@ -18,8 +22,20 @@
 const STATUS_MIRROR_TICK_MS : Int32 = 1000
 
 ///|
+/// 收尾宽限期(ms):收到退出请求后给 actor 一点时间结算最后一轮命令
+/// (索引落盘 + 同步历史攒批写出去),再撤 pid 文件、退出进程。
+/// 200ms 与「一轮命令 + 一次 JSONL 追加」同量级;再长只是让用户多等。
+const SHUTDOWN_GRACE_MS : Int32 = 200
+
+///|
 /// 进程退出(致命错误的统一出口;参数错误/闸门失败必须非零退出)。
 extern "C" fn c_exit(code : Int32) -> Unit = "syncx_exit"
+
+///|
+/// 控制端口可用性预检(同步 FFI,实现见 cliapp/port_probe.c)。
+/// 返回 0 = 空闲,1 = 有人监听,-1 = 未知。
+#borrow(host)
+extern "C" fn c_probe_port(host : Bytes, len : Int32, port : Int32) -> Int32 = "syncx_probe_port"
 
 ///|
 /// 系统熵源随机字节(control.token 生成;失败返回 0 长度)。
@@ -84,6 +100,14 @@ pub async fn run_start(args : StartArgs) -> Unit {
   @core.assert_format_version(config.format_version) catch {
     e => fatal(@core.FormatVersionError::to_text(e))
   }
+  // 单实例互斥(ADR-0025 §1):同一数据目录同一时刻只允许一个后端 —— 两个后端
+  // 各自扫描、各自写索引库,库会互相覆盖,这是「换后端」最贵的失败模式。
+  // 必须在**打开索引库之前**判,且不能指望控制端口的 bind 失败兜底:
+  // `@api.serve` 在 bind 失败时只打印一行就返回,进程会以退出码 0 静默结束。
+  match pid_holder(config_dir) {
+    Some(holder) => fatal("另一个后端正在运行:\{holder}")
+    None => ()
+  }
   // 配置热重载的共享单元格:api 写路由成功落盘后,回调重读盘上配置灌进来;
   // 所有「现读」读者(fs-watch 对账 / 拨号监督 / 镜像循环 / 会话面重建 /
   // 出站泵)从这里拿最新值,不再持有启动快照
@@ -115,6 +139,17 @@ pub async fn run_start(args : StartArgs) -> Unit {
     None => true
   }
   let dev = is_dev_mode(args, dist_missing)
+  // 控制端口预检(为什么必须自己做:见 port_probe.c 头注释 —— 端口被占时
+  // `@api.serve` 的 bind 在当前 async 版本上会静默挂住,不报错也不退出)。
+  // 判定用 connect 而不是 bind:后者在 BSD/macOS 上会被 SO_REUSEADDR 骗过。
+  match probe_port(control_host, control_port) {
+    1 => {
+      fatal(
+        "控制端口 \{control_host}:\{control_port} 已被占用(另一个 syncx daemon 或其它程序正在监听)。请先结束该进程(终端按 Ctrl-C,或 kill 它的 pid),或用 --control-port 换一个端口",
+      )
+    }
+    _ => ()
+  }
   if dev {
     // 降级说明:api 包尚未支持 vite 代理(--dev-vite)与 dist 缺省占位页,
     // 行为与 Node 的「无 dist」分支一致(占位页),vite HMR 不生效。
@@ -489,10 +524,24 @@ pub async fn run_start(args : StartArgs) -> Unit {
       device_infos=@api.device_infos_json(config),
       web_dist~,
       on_shutdown=Some(() => {
-        // TODO(cli):优雅关闭(关 peer 连接、收尾索引);当前直接退出
-        @log.info("shutdown requested, exiting", [])
-        let _ = handle.send(@daemon.Cmd::Shutdown)
-        c_exit(0)
+        // HTTP 处理器里不能阻塞,所以把收尾甩给常驻任务组跑(与信号路径同一条)。
+        // 原来这里直接 c_exit(0):actor 来不及结算最后一轮(同步历史攒批会丢),
+        // pid 文件也留在盘上,下一次 `syncx stop` 只能靠 stale 分支兜底。
+        group.spawn_bg(allow_failure=true, no_wait=true) <| () => {
+          @log.info("收到 shutdown 请求,正在关闭…", [])
+          graceful_shutdown(config_dir, handle)
+          c_exit(0)
+        }
+      }),
+      // 控制端口真的绑上了才写 pid:文件存在 == 在监听。写在 serve 返回值里
+      // 是不行的(serve 常驻不返回),写在 bind 之前又会让 stop 打到空气上。
+      on_listening=Some(async fn() -> Unit {
+        write_pid_record(config_dir, {
+          pid: Some(c_getpid()),
+          control_port: Some(control_port),
+          backend: Some(BACKEND),
+          version: Some(@core.VERSION),
+        })
       }),
       dev_mode=dev,
       upload_inspect=Some(upload_inspect_fn),
@@ -604,8 +653,54 @@ pub async fn run_start(args : StartArgs) -> Unit {
         }
       }
     })
-    @api.serve(api_options, "\{control_host}:\{control_port}")
+    // 信号 → 优雅退出。默认情况下 SIGINT/SIGTERM/SIGHUP 是 moonbitlang/async
+    // 的**全局取消信号**:整个程序被取消。取消不是错误,catch 接不住,只能
+    // 用 handle_cancellation 显式等它 —— 否则任务组直接展开,actor 来不及
+    // 结算最后一轮,pid 文件也留在盘上。
+    let cancelled = @async.handle_cancellation(async fn() -> Bool {
+      @api.serve(api_options, "\{control_host}:\{control_port}")
+      // serve 只在「地址非法 / 端口没绑上」时返回(它自己不抛错),不是正常退出
+      true
+    })
+    // 到这里 daemon 一定在退出:None = 收到信号,Some = serve 提前返回。
+    // 取消已经生效,后续异步操作会立刻再被取消 —— 收尾必须 protect_from_cancel。
+    @async.protect_from_cancel(async fn() -> Unit {
+      match cancelled {
+        None => @log.info("收到退出信号,正在关闭…", [])
+        Some(_) =>
+          @log.critical("fatal: 控制端口监听失败: {Detail}", [
+            Json::string("\{control_host}:\{control_port}"),
+          ])
+      }
+      graceful_shutdown(config_dir, handle)
+    })
+    // 显式退出(Node 同款 process.exit):取消态里任务组的收尾本身也是异步操作,
+    // 放它自然展开只会在下一个挂起点再被取消一次。资源已由上面那条收尾处理掉。
+    match cancelled {
+      None => c_exit(0)
+      Some(_) => c_exit(1)
+    }
   }
+}
+
+///|
+/// 退出前的收尾:信号路径与 `/api/shutdown` 共用同一条。
+///
+///   1. 停 actor —— 它会先把手上这批命令结算完(索引/历史落盘)再退出循环;
+///   2. 等一个宽限期,别让进程先于它走;
+///   3. 撤掉 pid 文件。残留的 pid 文件会让下一次 `syncx stop` 打到 stale 分支,
+///      更要紧的是让「同一数据目录只允许一个后端」的判定多绕一圈。
+///
+/// 不做「关 peer 连接」的显式动作:进程退出即断开,对端按 offline 处理并
+/// 自动重连(与 Node 的 process.exit 同效);这也是 MoonBit 侧唯一没接
+/// `close()` 的地方,记在 ADR-0026 里。
+async fn graceful_shutdown(
+  config_dir : String,
+  handle : @daemon.ActorHandle,
+) -> Unit {
+  let _ = handle.send(@daemon.Cmd::Shutdown)
+  @async.sleep(SHUTDOWN_GRACE_MS)
+  remove_pid_file(config_dir)
 }
 
 ///|

@@ -69,6 +69,13 @@ syncx 目前是单一 Node.js 实现:`src/` 约 25k 行 TypeScript,产出 `dist/
 **Node 侧改动约为十行**:读取 pid 记录后,若 `backend === 'rust'`,把错误文案换掉;
 其余存活判定逻辑不变。
 
+**2026-12-03 补记**:`backend` 现在取 `node | rust | moonbit` 三值,提示按对方的
+二进制名分流(`syncx stop` / `syncx-rs stop`)。MoonBit 后端**没有 `stop` 子命令**
+(只有 `start`),所以它对 `backend=moonbit` 不再指向一条敲了会回「尚未实现」的命令,
+改成「结束该进程(终端 Ctrl-C 或 `kill <pid>`)」;三端文案逐字一致。
+另外 MoonBit 侧把占用检查提到**打开索引库之前**(抢占式预检),因为它那边的
+`@api.serve` 在端口 bind 失败时只打印一行就返回,靠它兜底会变成「静默退出码 0」。
+
 **已知残余风险**:`kill -9` 后 pid 文件残留,若该 PID 被系统复用给无关进程,
 会被误判为「有后端在跑」。现有代码已有同样的风险面,本次不扩大;
 缓解手段(比对进程启动时间)需要读 `/proc/<pid>/stat` 或 `ps -o lstart`,

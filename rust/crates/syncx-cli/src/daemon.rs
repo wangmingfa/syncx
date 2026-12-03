@@ -7,7 +7,8 @@
 //! 关键约定:
 //!  * pid 记录 `{pid, controlPort, backend, version}`,0600,优雅退出时删除;
 //!  * `backend` 缺省按 `node` 处理 —— 那是本字段引入前的唯一实现,判成 node 是对的;
-//!  * 报错要能指出**对方是谁**,用户才知道该敲 `syncx stop` 还是 `syncx-rs stop`。
+//!  * 报错要能指出**对方是谁**,用户才知道该敲 `syncx stop` / `syncx-rs stop` /
+//!    `syncx-mb stop`(三端各自对应自己的二进制名)。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -101,11 +102,15 @@ pub fn is_process_alive(pid: u32) -> bool {
 }
 
 /// 后端实现的命令名:报错文案据此告诉用户该用哪条命令关掉对方。
-pub fn backend_stop_hint(backend: Option<&str>) -> &'static str {
-    if backend == Some(BACKEND) {
-        "syncx-rs stop"
-    } else {
-        "syncx stop"
+///
+/// `None` = 那个后端**没有** stop 子命令(MoonBit 后端目前只有 start,`stop`
+/// 会回「尚未实现」)—— 编一条敲了会报错的命令比不给提示更糟。
+/// 缺省/未知按 node 兜底(本字段引入前只有 Node)。
+pub fn backend_stop_hint(backend: Option<&str>) -> Option<&'static str> {
+    match backend {
+        Some("rust") => Some("syncx-rs stop"),
+        Some("moonbit") => None,
+        _ => Some("syncx stop"),
     }
 }
 
@@ -155,10 +160,12 @@ pub fn describe_pid_holder(config_dir: &Path) -> Option<String> {
         .as_ref()
         .map(|v| format!(", version={v}"))
         .unwrap_or_default();
-    Some(format!(
-        "backend={backend}, pid={pid}{version};请先执行 `{}` 再启动本版本",
-        backend_stop_hint(info.backend.as_deref())
-    ))
+    // 有 stop 子命令就指向命令;没有(MoonBit 后端)就说清「怎么结束它」
+    let tail = match backend_stop_hint(info.backend.as_deref()) {
+        Some(command) => format!("请先执行 `{command}` 再启动本版本"),
+        None => format!("请先结束该进程(在它所在终端按 Ctrl-C,或执行 `kill {pid}`)再启动本版本"),
+    };
+    Some(format!("backend={backend}, pid={pid}{version};{tail}"))
 }
 
 /// 把秒数格式化成人类可读的运行时长:`45s` / `12m30s` / `3h05m` / `2d04h`。
@@ -574,9 +581,13 @@ mod tests {
 
     #[test]
     fn backend_stop_hint_names_the_other_binary() {
-        assert_eq!(backend_stop_hint(Some("rust")), "syncx-rs stop");
-        assert_eq!(backend_stop_hint(Some("node")), "syncx stop");
-        assert_eq!(backend_stop_hint(None), "syncx stop");
+        assert_eq!(backend_stop_hint(Some("rust")), Some("syncx-rs stop"));
+        assert_eq!(backend_stop_hint(Some("node")), Some("syncx stop"));
+        assert_eq!(backend_stop_hint(None), Some("syncx stop"));
+        // 未知后端不猜,按 node 兜底
+        assert_eq!(backend_stop_hint(Some("ocaml")), Some("syncx stop"));
+        // MoonBit 后端没有 stop 子命令:明说「没有」,不编
+        assert_eq!(backend_stop_hint(Some("moonbit")), None);
     }
 
     #[test]

@@ -81,12 +81,20 @@ pub(all) struct ApiOptions {
   /// 按设备现取直发通道(None = 该设备离线,sendText/sendFile 自动进排队;
   /// 会话通道在 cli 装配层,api 只见闭包不见类型)。
   mut direct_transport : ((String) -> @direct.DirectTransport?)?
+  /// 监听成功回调(控制端口 bind 成功、开始 accept 之前触发一次)。
+  /// 装配层在这里写 `syncx.pid`:文件存在 == 真的在监听,`syncx stop`
+  /// 才不会打到一个还没起来(或根本起不来)的进程上。
+  mut on_listening : ListeningFn?
 }
 
 ///|
 /// 配置变更回调的形态:重读配置 + 派发重建命令(fs 读是 async,回调整体
 /// async;不做 git / 网络动作)。
 pub type ConfigChangedFn = async () -> Unit
+
+///|
+/// 监听成功回调的形态:bind 之后只做一次注册动作(写 pid 文件),轻且不阻塞。
+pub type ListeningFn = async () -> Unit
 
 ///|
 /// 通知装配层「配置已落盘」:写路由在 save_config 成功后调用;未接回调
@@ -117,6 +125,7 @@ pub fn ApiOptions::new(
   peer_port~ : Int32? = None,
   device_infos~ : Array[Json] = [],
   on_config_changed~ : ConfigChangedFn? = None,
+  on_listening~ : ListeningFn? = None,
 ) -> ApiOptions {
   let web_dist = match web_dist {
     Some(dist) => Some(dist)
@@ -145,6 +154,7 @@ pub fn ApiOptions::new(
     direct: None,
     direct_transport: None,
     on_config_changed,
+    on_listening,
   }
 }
 

@@ -4,6 +4,7 @@ package "wangmingfa/syncx/cliapp"
 import {
   "moonbitlang/async",
   "moonbitlang/async/aqueue",
+  "moonbitlang/core/debug",
   "moonbitlang/core/json",
   "wangmingfa/syncx/api",
   "wangmingfa/syncx/core",
@@ -13,6 +14,8 @@ import {
 }
 
 // Values
+pub const BACKEND : String = "moonbit"
+
 pub const BINARY_NAME : String = "syncx-mb"
 
 pub const CONFIG_LOCK_STALE_MS : Int64 = 30_000
@@ -47,6 +50,8 @@ pub const MIRROR_FLUSH_PERIOD_MS : Int32 = 2000
 
 pub const OLD_EXIT_WAIT_MS : Int64 = 120_000
 
+pub const PID_FILE : String = "syncx.pid"
+
 pub const PROCESSED_REMOTE_CAP : Int32 = 1000
 
 pub const PROCESSED_REMOTE_EVICT : Int32 = 500
@@ -61,6 +66,8 @@ pub const UPLOAD_KILL_PARENT_GRACE_MS : Int64 = 600
 
 pub fn asset_name(String, String) -> String
 
+pub fn backend_stop_hint(String?) -> String?
+
 pub fn build_banner_lines(String, String, Int32, Int32, String, Array[String], String?, String) -> Array[String]
 
 pub fn build_update_restart(Array[String]) -> UpdateRestart
@@ -72,6 +79,8 @@ pub fn compare_semver(String, String) -> Int32
 pub fn control_port_of_args(Array[String]) -> Int32
 
 pub fn default_config_path() -> String
+
+pub fn describe_pid_holder(PidRecord?, (Int32) -> Bool) -> String?
 
 pub fn detect_target() -> String raise UpdateError
 
@@ -125,7 +134,17 @@ pub fn pick_mode(Array[String]) -> Result[CliMode, String]
 
 pub fn pick_release(Array[@json.Json], String?) -> ReleaseAsset?
 
+pub fn pid_file_path(String) -> String
+
+pub async fn pid_holder(String) -> String?
+
+pub fn probe_port(String, Int32) -> Int32
+
+pub async fn read_pid_record(String) -> PidRecord?
+
 pub fn reconnect_delay_ms(Int32) -> Int32
+
+pub async fn remove_pid_file(String) -> Unit
 
 pub fn resolve_config_path(StartArgs) -> String
 
@@ -148,6 +167,8 @@ pub fn start_direct_pump(@direct.DirectService, DirectChannels, String, @aqueue.
 pub fn target_triple(String, String) -> String?
 
 pub fn valid_semver(String) -> Bool
+
+pub async fn write_pid_record(String, PidRecord) -> Unit
 
 // Errors
 pub(all) suberror CliError {
@@ -270,6 +291,16 @@ pub(all) struct PendingGitNotify {
   mut last_error : String?
   mut last_error_at : Int64?
 }
+
+#derive(Eq, @debug.Debug)
+pub(all) struct PidRecord {
+  pid : Int32?
+  control_port : Int32?
+  backend : String?
+  version : String?
+}
+pub fn PidRecord::from_json(@json.Json) -> Self
+pub fn PidRecord::to_json(Self) -> @json.Json
 
 pub(all) struct PushOutcome {
   sent : Array[String]

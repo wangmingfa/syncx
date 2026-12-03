@@ -474,6 +474,12 @@ pub async fn serve(options : ApiOptions, address : String) -> Unit {
         return
       }
     }
+    // 端口真的绑上了才通知装配层(cli 在这里写 pid 文件):run_forever 之前,
+    // 因为 run_forever 常驻不返回。
+    match options.on_listening {
+      Some(notify) => notify()
+      None => ()
+    }
     server.run_forever((request, body_reader, conn) => {
       if is_ws_upgrade(request) {
         match hub {

@@ -67,8 +67,24 @@ describe('pid 文件的 backend 字段(双后端互斥)', () => {
     expect(hint).not.toContain('syncx-rs');
   });
 
-  it('backendStopHint 覆盖两种实现', () => {
+  it('存活的 MoonBit 后端不指向不存在的 stop 命令', () => {
+    // MoonBit 后端目前只有 start(`stop` 回「尚未实现」),所以文案必须改成
+    // 「怎么结束它」—— 否则用户照着一敲就是一条报错。
+    const d = dir();
+    writeFileSync(
+      pidFilePath(d),
+      JSON.stringify({ pid: process.pid, backend: 'moonbit', version: '0.6.1' }),
+    );
+    const hint = describePidHolder(d);
+    expect(hint).toContain('backend=moonbit');
+    expect(hint).toContain('Ctrl-C');
+    expect(hint).toContain(`kill ${process.pid}`);
+    expect(hint).not.toContain('syncx-mb stop');
+  });
+
+  it('backendStopHint 覆盖三种实现', () => {
     expect(backendStopHint('rust')).toBe('syncx-rs stop');
+    expect(backendStopHint('moonbit')).toBeUndefined();
     expect(backendStopHint('node')).toBe('syncx stop');
     expect(backendStopHint(undefined)).toBe('syncx stop');
   });

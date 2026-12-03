@@ -71,6 +71,18 @@
       实现在 `moonbit/api/history_page.mbt`,时间文案由 `daemon/timefmt.mbt` 提供。
       认证门按前缀 `/history` 单独挂一次(页面不比 API 宽松);转义用 `replace_all`。
       真机侧由联调脚本**判据 6**复验(两侧都拿到渲染好的 HTML 表格)。
+- [x] **`syncx.pid` 单实例互斥 + 信号优雅退出**(2026-12-03 补齐 MoonBit,三端齐):
+      启动前读 `<configDir>/syncx.pid` 判占用(文件缺失/损坏/进程已退都算陈旧锁;
+      存活则退出码 1 并报出对方的 `backend` / `pid` / `version`),占用时不再动索引库。
+      MoonBit 侧是**抢占式预检**(打开索引之前就问),另两端仍只在控制端口 bind 失败时
+      报占用者;`backend` 取值扩为 `node | rust | moonbit`,停止提示按二进制名分流
+      (MoonBit 没有 `stop` 子命令,提示改成「结束该进程」而不是编一条敲了会报错的命令)。
+      SIGINT/SIGTERM/SIGHUP 走 async 的全局取消信号 → 同一条收尾(停 actor、等它结算、
+      撤 pid 文件),`POST /api/shutdown` 也走同一条;真机实测 SIGTERM/SIGINT 退出码 0、
+      0.2–0.3s 内消失且 pid 文件被清掉。
+      顺带修掉一个既有陷阱:控制端口被占时 `@api.serve` 的 bind 在 moonbitlang/async
+      0.22.5 上会**静默挂住**(不报错也不退出),现由同步 `connect` 预检
+      (`cliapp/port_probe.c`)在启动最早期拦下,退出码 1 + 可读原因。
 
 ## 中期(特色差异化)
 

@@ -31,20 +31,30 @@ export interface PidRecord {
   pid?: number;
   controlPort?: number;
   /**
-   * 持有该数据目录的后端实现。Node 与 Rust 共用同一 configDir(见 docs/adr/0025),
+   * 持有该数据目录的后端实现。三个后端共用同一 configDir(见 docs/adr/0025),
    * 同一时刻只允许一个后端运行;第二个启动时报错要指明对方身份,用户才知道该用
-   * `syncx stop` 还是 `syncx-rs stop`。
+   * `syncx stop` / `syncx-rs stop` / `syncx-mb stop`。
    *
    * 缺省(本字段引入前的 pid 文件)= 'node':那时只有 Node 实现,判成 node 是对的。
    */
-  backend?: 'node' | 'rust';
+  backend?: Backend;
   /** 持有者的软件版本,仅用于报错时给出足够信息。 */
   version?: string;
 }
 
-/** 后端实现的命令名:报错文案据此告诉用户该用哪条命令关掉对方。 */
-export function backendStopHint(backend: 'node' | 'rust' | undefined): string {
-  return backend === 'rust' ? 'syncx-rs stop' : 'syncx stop';
+/** 持有数据目录的后端标识(pid 文件 `backend` 字段的取值域)。 */
+export type Backend = 'node' | 'rust' | 'moonbit';
+
+/**
+ * 后端实现的命令名:报错文案据此告诉用户该用哪条命令关掉对方。
+ *
+ * 返回 undefined = 那个后端**没有** stop 子命令(MoonBit 后端目前只有 start,
+ * `stop` 会回「尚未实现」)。编一条敲了会报错的命令比不给提示更糟。
+ */
+export function backendStopHint(backend: Backend | undefined): string | undefined {
+  if (backend === 'rust') return 'syncx-rs stop';
+  if (backend === 'moonbit') return undefined;
+  return 'syncx stop';
 }
 
 /**
@@ -66,7 +76,12 @@ export function describePidHolder(configDir: string): string | undefined {
   if (typeof pid !== 'number' || !isProcessAlive(pid)) return undefined;
   const backend = info.backend ?? 'node'; // 缺省 = 本字段引入前只有 Node 实现
   const ver = info.version ? `, version=${info.version}` : '';
-  return `backend=${backend}, pid=${pid}${ver};请先执行 \`${backendStopHint(info.backend)}\` 再启动本版本`;
+  // 有 stop 子命令就指向命令;没有(MoonBit 后端)就说清「怎么结束它」
+  const stop = backendStopHint(info.backend);
+  const tail = stop
+    ? `请先执行 \`${stop}\` 再启动本版本`
+    : `请先结束该进程(在它所在终端按 Ctrl-C,或执行 \`kill ${pid}\`)再启动本版本`;
+  return `backend=${backend}, pid=${pid}${ver};${tail}`;
 }
 
 export function pidFilePath(configDir: string): string {
