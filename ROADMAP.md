@@ -90,6 +90,14 @@
       与「同设备重连顶掉旧会话」两处都调 `release_claims`)。`in_flight_receives`(镜像提交
       drain 闸的判据)随之改成「60 秒内续期过的认领数」,块响应到达即续期,慢链路不被误判停滞。
       单测见 `daemon/ledger_test.mbt`(同版本只规划一份 / 拆除后立刻可接手 / 不同版本照常规划)。
+- [x] **磁盘空间守卫**(2026-12-03 补齐 MoonBit:接收侧判定与重放对齐 Node):`daemon/diskguard.mbt`
+      量盘(statvfs,`disk.c` 自带 stub)+ `disk_allows`(净需 + 256MB 水位)+ `estimate_inbound_bytes`
+      (扣掉被覆盖本地文件的释放体积与盘上已收的中间态,后者只读 manifest 位图)。`execute_plan`
+      规划后判一次,不足就整轮跳过 receive/conflict(删除与外推照常),那轮索引原文挂在会话上;
+      扫描心跳复检空间恢复后 `retry_disk_blocked` 原样重放,仍不足则继续等。量不到盘 = 放行。
+      遗留:目录卡错误横幅(`folderErrors`)未接,拦下只记日志 + `/api/status` 带 `diskBlocked: true`;
+      按需同步占位未接线,故无「按需 receive 不占盘」的排除项。顺带订正 README:Rust 的
+      `check_disk_space` 装配时恒为 `None`,同步接收这条路上本来就没有判定(直发收件是另一套)。
 
 ## 中期(特色差异化)
 

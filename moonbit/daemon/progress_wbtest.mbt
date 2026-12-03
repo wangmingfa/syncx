@@ -25,6 +25,7 @@ fn prog_session() -> PeerSession {
     serving: Map([]),
     rate_samples: [],
     events: [],
+    disk_blocked_round: None,
   }
 }
 

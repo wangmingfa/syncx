@@ -23,6 +23,8 @@ pub const DEFERRED_MAX : Int32 = 4096
 
 pub const DEGRADED_SCAN_INTERVAL_MS : Int32 = 30_000
 
+pub const DISK_GUARD_MIN_FREE_BYTES : Int64 = 268435456
+
 pub const EMPTY_DIRS_MAX : Int32 = 2000
 
 pub const FS_WATCH_ALIVE_PROBE_MS : Int32 = 1000
@@ -89,6 +91,8 @@ pub fn compose_mirror_commit_message(String, Array[String], strip? : Bool) -> St
 
 pub async fn count_unpushed_commits(String) -> Int32?
 
+pub fn disk_allows(Int64?, Int64) -> Bool
+
 pub fn entry_fingerprint(Entry) -> String
 
 pub fn event_ignore_filter(@core.IgnoreRuleset) -> (String) -> Bool
@@ -98,6 +102,8 @@ pub async fn find_index_lock(String) -> IndexLockInfo?
 pub fn format_local_time(Int64) -> String
 
 pub fn format_local_time_in(Int64, @time.Zone) -> String
+
+pub fn free_bytes_at(String) -> Int64?
 
 pub async fn get_commit_info(String, String, String) -> CommitInfo?
 
@@ -364,6 +370,7 @@ pub(all) struct FolderStatus {
   git_changes : Int32
   git_unpushed : Int32
   in_flight_receives : Int32
+  disk_blocked : Bool
 }
 
 pub(all) struct FsWatchFolder {

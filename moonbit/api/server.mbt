@@ -387,6 +387,12 @@ pub fn status_json(options : ApiOptions) -> Json {
         // 前端 FolderInfo.devices 是必填数组(目录卡 folderActions 直接 .length),
         // 对端清单尚未接入 actor 统计,先缺省空数组
         item.set("devices", Json::array([]))
+        // 磁盘守卫拦着入向接收(盘快满,见 daemon/diskguard.mbt):只在真值时
+        // 上线,常态轮次不添噪声。前端的目录卡错误横幅走的是 folderErrors,
+        // 那条通道尚未接入,这里先给状态位。
+        if folder.disk_blocked {
+          item.set("diskBlocked", Json::boolean(true))
+        }
         folders.push(Json::object(item))
         // 目录卡冲突徽标(键 = 目录 id,对齐前端 conflictCounts)
         conflicts.set(folder.id, Json::number(folder.conflicts.to_double()))

@@ -197,6 +197,9 @@ pub(all) struct FolderStatus {
   /// 各会话在途接收的总条数(镜像提交的 drain 闸判据;Node receiveLedger
   /// 的等价物 —— 块未拉齐时通知先挂着,不把半套文件定格成提交)。
   in_flight_receives : Int32
+  /// 磁盘守卫正拦着入向接收(盘快满了;见 diskguard.mbt)。空间恢复后由扫描
+  /// 心跳自动复检并重放被拦下的那轮。
+  disk_blocked : Bool
 }
 
 ///|
@@ -351,6 +354,19 @@ priv struct PeerSession {
   rate_samples : Array[RatePoint]
   /// 运行期事件(上层经 DrainEvents 取走)。
   events : Array[SyncEventRecord]
+  /// 磁盘守卫拦下的那轮索引(原文 + full/relayed):空间恢复后原样重放。
+  /// 不能只等对端下一轮增量 —— 对端没有新改动就不会再发,接收会无限期停摆。
+  mut disk_blocked_round : DiskBlockedRound?
+}
+
+///|
+/// 被磁盘守卫拦下的一轮索引(对应 Node `diskBlockedRetry` / Rust
+/// `Peer::disk_blocked`):重放走与首次规划完全相同的路径,守卫会再判一次,
+/// 仍不足就重新挂起等下次复检。
+priv struct DiskBlockedRound {
+  entries : Array[@net.WireEntry]
+  full : Bool
+  relayed : Bool
 }
 
 ///|
@@ -405,6 +421,9 @@ priv struct Folder {
   /// 基线扫描未跑完:首扫的存量文件不算「新增」,也不写同步历史 ——
   /// 与 Node `baselinePending` 同口径(索引库本来是空的 = 基线)。
   mut baseline_pending : Bool
+  /// 磁盘守卫此刻是否拦着入向接收(见 diskguard.mbt)。解除由扫描心跳复检
+  /// 完成:空间恢复 → 清标志 → 重放各会话被拦下的那轮索引。
+  mut disk_blocked : Bool
 }
 
 ///|
@@ -536,6 +555,7 @@ fn make_folder(spec : FolderSpec) -> Folder raise IndexStoreError {
     schedule: spec.schedule,
     full_index_sent: Map([]),
     baseline_pending: local_index.is_empty(),
+    disk_blocked: false,
   }
   // 装载期回溯清理(与 Node createFolderState / Rust load_index 同口径):
   // 硬忽略条目连墓碑一起断根,软忽略只摘活条目(墓碑是删除传播载体,保留),
@@ -942,6 +962,14 @@ async fn SessionActor::do_scan(
   }
   // 基线结算:首扫跑完,后续扫描的改动才算「新增/修改」(Node 同口径)
   folder.baseline_pending = false
+  // 磁盘守卫复检(与 Node 扫描心跳里的 `if (folder.diskBlocked) checkFolderDiskSpace(folder, 0)`
+  // 同一时机):扫描本来就在周期跑,顺手问一次盘;恢复了就清标志并重放各会话
+  // 被拦下的那轮索引。扫描被暂停/时段挡住时不复检 —— 数据面本来就停着。
+  if folder.disk_blocked && disk_allows(free_bytes_at(folder.root), 0L) {
+    folder.disk_blocked = false
+    @log.info("磁盘空间已恢复,继续接收 {Folder}", [Json::string(folder.id)])
+    self.retry_disk_blocked(folder)
+  }
   // git 提交检测挂扫描轮尾(与 Node checkGitCommits 同构):只处理启用了
   // 发送的模式;基线结算在 GitWatcher 内部 —— 首轮只记基线绝不重放历史,
   // 检测当轮推进基线,送达保证交给上层(镜像端的工作树/对端回执)。
@@ -1198,6 +1226,7 @@ async fn SessionActor::do_peer_open(
     serving: Map([]),
     rate_samples: [],
     events: [],
+    disk_blocked_round: None,
   }
   folder.peers.set(device, session)
   let fingerprint = index_fingerprint(local_entries(folder))
@@ -1604,6 +1633,24 @@ async fn SessionActor::do_apply_plan(self : SessionActor, id : String) -> Unit {
 }
 
 ///|
+/// 磁盘守卫放行后重放被拦下的那轮索引(对应 Node `peer.retryDiskBlocked`)。
+/// 走与首次规划完全相同的路径:守卫会再判一次,仍不足就重新挂起等下次复检,
+/// 所以这里不必预判空间 —— 判定只有一处,不给「重放绕过守卫」留口子。
+async fn SessionActor::retry_disk_blocked(
+  self : SessionActor,
+  folder : Folder,
+) -> Unit {
+  for _, session in folder.peers {
+    let round = match session.disk_blocked_round {
+      Some(r) => r
+      None => continue
+    }
+    session.disk_blocked_round = None
+    self.execute_plan(folder, session, round.entries, round.full, round.relayed)
+  }
+}
+
+///|
 /// 一次索引批次的规划与执行。对应 Rust `Peer::on_peer_index` 的主循环;
 /// delete 分支比较「哪一侧的墓碑更新」而不是「本地是不是墓碑」—— 两侧都是
 /// 墓碑但版本不同时按后者判断会永远回推旧墓碑,版本永不收敛。
@@ -1638,11 +1685,59 @@ async fn SessionActor::execute_plan(
   } else {
     @core.build_delta_plan(local_core, remote_core)
   }
+  // 磁盘空间守卫:先预估本轮入向净需字节(扣掉将被覆盖的本地文件释放的体积
+  // 与盘上已在的中间态),装不下就整轮跳过 receive/conflict —— 宁可推迟,
+  // 也不要写到一半失败。删除照常应用(释放空间的方向),外推照常(不占本机盘);
+  // 这轮索引原文挂到会话上,空间恢复后由扫描心跳重放(见 retry_disk_blocked)。
+  let mut disk_skips_receive = false
+  let needed = estimate_inbound_bytes(
+    folder.root,
+    folder.local_index,
+    remote,
+    actions,
+  )
+  let free = free_bytes_at(folder.root)
+  if needed > 0L && !disk_allows(free, needed) {
+    disk_skips_receive = true
+    session.disk_blocked_round = Some({
+      entries: wire_entries,
+      full,
+      relayed,
+    })
+    // 横幅只在状态迁移时记一次:每轮索引与扫描心跳都会复检,每次都记就是刷屏
+    if !folder.disk_blocked {
+      folder.disk_blocked = true
+      @log.warn("磁盘空间不足,暂缓接收 {Folder}:需 {Needed} 字节,可用 {Free}", [
+        Json::string(folder.id),
+        Json::string(needed.to_string()),
+        Json::string(
+          match free {
+            Some(bytes) => bytes.to_string()
+            None => "未知"
+          },
+        ),
+      ])
+    }
+  } else {
+    // 本轮放行:清掉积压,避免重连/新改动后旧索引被重复重放
+    session.disk_blocked_round = None
+    folder.disk_blocked = false
+  }
   let sends : Array[@net.WireEntry] = []
   for action in actions {
     let path = action.path()
     if is_paused_path(folder, path) {
       continue // 冻结路径:既不接收也不外推
+    }
+    // 磁盘守卫拦下时只跳过「往本机写」的动作;send / delete 照常
+    if disk_skips_receive {
+      let writes_locally = match action {
+        Receive(..) | Conflict(..) => true
+        _ => false
+      }
+      if writes_locally {
+        continue
+      }
     }
     match action {
       Send(..) =>
@@ -1712,7 +1807,6 @@ async fn SessionActor::execute_plan(
       Receive(..) =>
         match remote.get(path) {
           Some(remote_entry) =>
-            // 单飞闸门:同目录另一条会话已在收这个版本就跳过(见 ledger.mbt)
             // 单飞闸门:同目录另一条会话已在收这个版本就跳过(见 ledger.mbt)
             if try_claim(folder.claims, session, remote_entry) {
               self.open_receive(folder, session, path, remote_entry, None, false)
@@ -2553,6 +2647,7 @@ fn SessionActor::publish(self : SessionActor) -> Unit {
       git_changes: folder.git_changes,
       git_unpushed: folder.git_unpushed,
       in_flight_receives: in_flight,
+      disk_blocked: folder.disk_blocked,
     })
   }
   // syncProgress 聚合(status 数据面):每目录每会话一条、仅非零项(对齐

@@ -59,6 +59,9 @@ export interface FolderInfo {
   e2eKeySet?: boolean;
   /** 被标记为「不可信」的设备 id 列表:对这些设备只发密文视图,永不回源明文。 */
   e2eUntrusted?: string[];
+  /** 盘快满:后端已整轮拦下入向接收,等空间恢复自动重放(仅在真值时下发)。
+   *  MoonBit 后端目前只上线这个状态位,目录卡错误横幅(folderErrors)尚未接线。 */
+  diskBlocked?: boolean;
 }
 
 /** 与后端 SharedFolderConfig.gitSync 取值保持一致。 */
