@@ -25,6 +25,10 @@ pub const DEGRADED_SCAN_INTERVAL_MS : Int32 = 30_000
 
 pub const DISK_GUARD_MIN_FREE_BYTES : Int64 = 268435456
 
+pub const DRIFT_INTERVAL_MS_DEFAULT : Int64 = 1800000
+
+pub const DRIFT_SAMPLE_N_DEFAULT : Int32 = 8
+
 pub const EMPTY_DIRS_MAX : Int32 = 2000
 
 pub const FS_WATCH_ALIVE_PROBE_MS : Int32 = 1000
@@ -91,9 +95,17 @@ pub fn compose_mirror_commit_message(String, Array[String], strip? : Bool) -> St
 
 pub async fn count_unpushed_commits(String) -> Int32?
 
+pub fn declared_drift(Entry, Entry) -> (String, Int32)?
+
 pub fn disk_allows(Int64?, Int64) -> Bool
 
+pub fn drift_fingerprint(DriftFinding) -> String
+
+pub fn drift_fingerprints(Array[DriftFinding]) -> Map[String, Unit]
+
 pub fn entry_fingerprint(Entry) -> String
+
+pub fn equal_pairs(Map[String, Entry], Map[String, Entry]) -> Array[(String, Entry, Entry)]
 
 pub fn event_ignore_filter(@core.IgnoreRuleset) -> (String) -> Bool
 
@@ -151,6 +163,8 @@ pub fn is_commit_hash(String) -> Bool
 
 pub async fn is_git_repo(String) -> Bool
 
+pub fn judge_slot(SlotSample, Bytes?) -> DriftFinding?
+
 pub async fn list_commit_files(String, String) -> Array[GitCommitFileEntry]
 
 pub async fn list_raw_commit_messages(String, String) -> Array[String]?
@@ -159,9 +173,13 @@ pub async fn list_recent_commits(String, limit? : Int32, skip? : Int32) -> Array
 
 pub async fn list_unpushed_commits(String, limit? : Int32) -> Array[GitCommitEntry]?
 
+pub fn local_audit_candidates(Array[Entry]) -> Array[LocalCandidate]
+
 pub fn make_history(ts~ : Int64, folder_id~ : String, path~ : String, action~ : String, direction~ : String, device_id? : String?, duration_ms? : Int64?, kind? : String?, slot? : Int32?, detail? : String?) -> HistoryRecord
 
 pub async fn mtime_ms(String) -> Int64?
+
+pub fn new_drift_findings(Map[String, Unit], Array[DriftFinding]) -> Array[DriftFinding]
 
 pub fn new_session_actor(String, Array[FolderSpec], on_git_notify? : async (@net.ControlMessage) -> Unit, holidays? : HolidayStore, history_dir? : String, history_max? : Int32) -> SessionActor raise IndexStoreError
 
@@ -177,7 +195,13 @@ pub fn parse_version_name(String) -> (String, Int64)?
 
 pub fn partial_paths(String) -> PartialPaths
 
+pub fn pick_slot(String, Int32) -> Int32
+
+pub fn plan_local_samples(Array[LocalCandidate], Int32, Int32) -> Array[SlotSample]
+
 pub async fn prune_scratch_file(String, String, now? : Int64) -> Bool
+
+pub fn read_drift_knobs() -> DriftKnobs
 
 pub async fn read_file_at(String, String, String) -> HeadRead
 
@@ -198,6 +222,8 @@ pub fn report_zone() -> @time.Zone
 pub async fn resolve_share_path(String, String, Bool) -> String raise ExecutorError
 
 pub async fn rewrite_commit_messages(String, String) -> GitRewriteResult
+
+pub fn run_declared_audit(Array[(String, Entry, Entry)], Int32, Int32, String) -> DriftReport
 
 pub async fn run_git(String, String, Array[String]) -> (Int32, String, String) raise GitError
 
@@ -312,6 +338,33 @@ pub(all) enum ConflictPolicy {
   KeepBoth
   LocalWins
   NewestWins
+}
+
+pub(all) struct DriftFinding {
+  kind : String
+  path : String
+  slot : Int32
+  detail : String
+}
+
+pub(all) struct DriftKnobs {
+  sample_n : Int32
+  interval_ms : Int64
+}
+
+pub(all) struct DriftReport {
+  peer : String
+  round : Int32
+  summary : DriftSummary
+  findings : Array[DriftFinding]
+}
+
+pub(all) struct DriftSummary {
+  candidates : Int32
+  sampled : Int32
+  declared : Int32
+  disk : Int32
+  unreadable : Int32
 }
 
 pub(all) struct EmptyDirDeleteResult {
@@ -537,6 +590,12 @@ pub fn IndexStore::remove_entry(Self, String) -> Unit raise IndexStoreError
 pub fn IndexStore::save_entries(Self, Array[Entry]) -> Unit raise IndexStoreError
 pub fn IndexStore::save_entry(Self, Entry) -> Unit raise IndexStoreError
 
+pub(all) struct LocalCandidate {
+  entry : Entry
+  cdc : Bool
+  hashes : Array[String]
+}
+
 pub(all) struct LocalExecutor {
   root : String
   trash_dir : String
@@ -641,6 +700,15 @@ pub fn SlotBitmap::has(Self, Int32) -> Bool
 pub fn SlotBitmap::new(Int32) -> Self
 pub fn SlotBitmap::set(Self, Int32) -> Unit
 pub fn SlotBitmap::to_base64(Self) -> String
+
+pub(all) struct SlotSample {
+  entry : Entry
+  cdc : Bool
+  slot : Int32
+  offset : Int64
+  length : Int32
+  declared : String
+}
 
 pub struct SnapshotCell {
   mut value : StatusSnapshot

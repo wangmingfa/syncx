@@ -105,6 +105,13 @@
       `openPending` 时就转(靠 23 次块重试覆盖「对端还没落地」的空窗),MoonBit 的块重试只有
       3 次 / 15 秒,提前转会令兄弟端耗尽重试放弃整条接收 —— 所以等真正落地后再转,链路串行
       但每条转发都立刻供得出内容。测试 `daemon/relay_test.mbt` 四例。
+- [x] **drift 哨兵**(2026-12-03 补齐 MoonBit,ADR-0022;Rust 仍无):`daemon/drift.mbt` 是纯判定,
+      两道检查按数据来源分开挂 —— **A 宣告 vs 宣告**在 `execute_plan` 末尾(零 IO,本会话在收/在供
+      就跳过),**B 宣告 vs 磁盘**在 `do_scan` 末尾(每槽一次定位读 + 一次 sha256,验盘前先用
+      `Entry::is_unchanged` 挡掉索引已过期的条目)。默认 8 条 / 30 分钟,`SYNCX_DRIFT_SAMPLE_N` /
+      `SYNCX_DRIFT_INTERVAL_MS` 可覆盖(0 = 关)。检出按 `kind|path|slot|detail` 与上一轮比指纹去重
+      后落同步历史(`action="drift"`,`unreadable` 不入库),日志里计数行每轮照打。测试:
+      `daemon/drift_wbtest.mbt` 六例 + `daemon/drift_test.mbt` 两例(声明漂移 / 盘上不符各记一条)。
 
 ## 中期(特色差异化)
 

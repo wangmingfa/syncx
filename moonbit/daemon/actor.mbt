@@ -431,6 +431,18 @@ priv struct Folder {
   /// 磁盘守卫此刻是否拦着入向接收(见 diskguard.mbt)。解除由扫描心跳复检
   /// 完成:空间恢复 → 清标志 → 重放各会话被拦下的那轮索引。
   mut disk_blocked : Bool
+  /// drift 哨兵对端轮(检查 A:宣告 vs 宣告)的节流状态。同一目录所有会话共用
+  /// 一份 —— 各记各的会把一次分叉按连接报两遍,而轮次归零等于抽样槽位永远不
+  /// 轮换(Node `driftState` 同理)。
+  mut drift_round : Int
+  mut drift_last_at : Int64
+  /// 本地巡检(检查 B:宣告 vs 磁盘)的节流状态,与上面那份**分开**:两道按不同
+  /// 数据来源挂在不同的节拍上(A 跟着对端索引,B 跟着扫描心跳)。
+  mut local_audit_round : Int
+  mut local_audit_last_at : Int64
+  /// 上一轮报过的检出指纹:同一处不一致连续命中不重复入库(见 drift.mbt 的
+  /// `drift_fingerprint`)。消失后再出现要重新入库,所以每轮整体替换。
+  drift_reported : Map[String, Unit]
 }
 
 ///|
@@ -477,6 +489,11 @@ pub struct SessionActor {
   /// 与 Node「判定只在后端做一份,前端只渲染」同口径)。
   priv mut schedule_rows : Array[ScheduleStateRow]
   priv mut schedule_banner : ScheduleBannerRow?
+  /// drift 哨兵的两个旋钮(抽样条数 / 最小间隔):构造时读一次 —— 与 Node
+  /// 「建管线时读」同一口径(见 drift.mbt 的 `read_drift_knobs`)。`sample_n = 0`
+  /// 把两道检查一起关掉。
+  priv drift_sample_n : Int
+  priv drift_interval_ms : Int64
 }
 
 ///|
@@ -563,6 +580,11 @@ fn make_folder(spec : FolderSpec) -> Folder raise IndexStoreError {
     full_index_sent: Map([]),
     baseline_pending: local_index.is_empty(),
     disk_blocked: false,
+    drift_round: 0,
+    drift_last_at: 0L,
+    local_audit_round: 0,
+    local_audit_last_at: 0L,
+    drift_reported: Map([]),
   }
   // 装载期回溯清理(与 Node createFolderState / Rust load_index 同口径):
   // 硬忽略条目连墓碑一起断根,软忽略只摘活条目(墓碑是删除传播载体,保留),
@@ -642,6 +664,9 @@ pub fn new_session_actor(
     folders.push(make_folder(spec))
   }
   let now = now_ms()
+  // drift 哨兵的旋钮在构造时读一次(环境变量 SYNCX_DRIFT_SAMPLE_N /
+  // SYNCX_DRIFT_INTERVAL_MS;0 = 关掉整道检查)。
+  let drift_knobs = read_drift_knobs()
   let actor : SessionActor = {
     rx: @async.Queue(kind=Unbounded),
     device_id,
@@ -672,6 +697,8 @@ pub fn new_session_actor(
     history_pending: [],
     schedule_rows: [],
     schedule_banner: None,
+    drift_sample_n: drift_knobs.sample_n,
+    drift_interval_ms: drift_knobs.interval_ms,
   }
   actor.publish()
   actor
@@ -979,6 +1006,10 @@ async fn SessionActor::do_scan(
     @log.info("磁盘空间已恢复,继续接收 {Folder}", [Json::string(folder.id)])
     self.retry_disk_blocked(folder)
   }
+  // drift 哨兵的本地巡检:验「本机宣告 vs 本机盘」。放在本轮扫描与本地改动落地
+  // 之后(否则刚写的文件会让索引显得在撒谎),并按目录共享的间隔节流;没有对端
+  // 在线时照跑 —— 这正是它相对「对端轮」多出来的那块覆盖。
+  self.maybe_run_local_audit(folder)
   // git 提交检测挂扫描轮尾(与 Node checkGitCommits 同构):只处理启用了
   // 发送的模式;基线结算在 GitWatcher 内部 —— 首轮只记基线绝不重放历史,
   // 检测当轮推进基线,送达保证交给上层(镜像端的工作树/对端回执)。
@@ -1672,6 +1703,276 @@ async fn SessionActor::retry_disk_blocked(
   }
 }
 
+// ==================== drift 哨兵(抽样审计) ====================
+
+///|
+/// 定位读一段字节,读不满也返回实际读到的部分(`None` = 打不开 / 读失败)。
+/// 与 `read_chunk_at` 的差别就在这里:短内容要照哈希 ——「盘上比索引说的少」
+/// 正是索引在撒谎的一种(见 drift.mbt 的 `judge_slot`)。
+async fn read_drift_bytes(
+  abs : String,
+  offset : Int64,
+  length : Int,
+) -> Bytes? {
+  if length <= 0 {
+    return None
+  }
+  let file = @fs.open(abs, mode=ReadOnly) catch { _ => return None }
+  defer file.close()
+  let buf : FixedArray[Byte] = FixedArray::make(length, b'\x00')
+  let mut filled = 0
+  while filled < length {
+    let n = file.read_at(
+      buf,
+      position=offset + filled.to_int64(),
+      offset=filled,
+      len=length - filled,
+    ) catch {
+      _ => -1
+    }
+    if n <= 0 {
+      break
+    }
+    filled += n
+  }
+  Some(Bytes::from_array(buf.exact_view(end=filled)))
+}
+
+///|
+/// 验一条样本:路径解析 → 盘上 size/mtime 与索引是否还对得上 → 定位读一块 →
+/// 比哈希。返回 `None` = 一致(读不出来一律归 `unreadable`,不是漂移)。
+async fn audit_one_sample(
+  folder : Folder,
+  sample : SlotSample,
+) -> DriftFinding? {
+  let path = sample.entry.path
+  let abs = resolve_share_path(folder.root, path, false) catch {
+    _ =>
+      return Some({
+        kind: "unreadable",
+        path,
+        slot: sample.slot,
+        detail: "unsafe path",
+      })
+  }
+  let size = @fs.file_size(abs) catch {
+    _ =>
+      return Some({
+        kind: "unreadable",
+        path,
+        slot: sample.slot,
+        detail: "file absent",
+      })
+  }
+  let mtime = match mtime_ms(abs) {
+    Some(stamp) => stamp
+    None =>
+      return Some({
+        kind: "unreadable",
+        path,
+        slot: sample.slot,
+        detail: "file absent",
+      })
+  }
+  // 本机正在改这份文件:索引还没跟上,盘上字节与旧宣告不符是**预期**,不是漂移。
+  // 判据与扫描器的免哈希快速路径同源(`Entry::is_unchanged`)—— 它自己都不信
+  // 这种条目的块哈希,哨兵再拿它当基准去验盘,就是拿一张已知过期的收据对账。
+  if !sample.entry.is_unchanged(size, mtime) {
+    return Some({
+      kind: "unreadable",
+      path,
+      slot: sample.slot,
+      detail: "index stale (edited locally since scan)",
+    })
+  }
+  judge_slot(sample, read_drift_bytes(abs, sample.offset, sample.length))
+}
+
+///|
+/// drift 哨兵的对端轮(检查 A:宣告 vs 宣告,零 IO)。
+///
+/// 三道门:①旋钮关到 0;②这条会话此刻有传输在跑(收或供)—— 理由见
+/// `execute_plan` 尾部;③距**本目录**上次审计未到间隔。状态挂在 Folder 上,
+/// 所以这条闸门管整个目录:间隔到点后第一个交换索引的对端跑掉这一轮,其余对端
+/// 整个窗口内被跳过 —— A 比的是那个对端的宣告,三台以上设备时安静的那几台覆盖率
+/// 低于按轮数算出的上界(取舍见 docs/adr/0022 的 Consequences)。
+fn SessionActor::maybe_run_declared_audit(
+  self : SessionActor,
+  folder : Folder,
+  session : PeerSession,
+  remote : Map[String, Entry],
+) -> Unit {
+  if self.drift_sample_n <= 0 {
+    return
+  }
+  let now = now_ms()
+  let active = aggregate_sync_progress(folder.id, session, now)
+  if active.pending > 0 || active.sending > 0 {
+    return
+  }
+  if now - folder.drift_last_at < self.drift_interval_ms {
+    return
+  }
+  folder.drift_last_at = now
+  folder.drift_round = folder.drift_round + 1
+  let report = run_declared_audit(
+    equal_pairs(remote, folder.local_index),
+    self.drift_sample_n,
+    folder.drift_round,
+    session.remote_device_id,
+  )
+  self.report_drift(folder, report)
+}
+
+///|
+/// drift 哨兵的本地巡检(检查 B:本机宣告 vs 本机盘),跟着扫描心跳跑。
+///
+/// 与对端轮的分工按**数据来源**划:A 只在收到对端索引的那一刻拿得起候选集;
+/// B 的输入全在本机索引里,不需要任何对端配合。挂在对端轮上时两类盘永远验不到:
+/// 对端长期离线 / 目录安静到没有索引交换的盘,以及端到端加密的盲区设备。
+///
+/// 目录里任一条会话在收 / 在供就不巡检:一是别跟传输抢盘(每槽一次定位读),
+/// 二是刚落地的文件可能还没回读索引,拿旧宣告验新字节只会得到假 drift。
+async fn SessionActor::maybe_run_local_audit(
+  self : SessionActor,
+  folder : Folder,
+) -> Unit {
+  if self.drift_sample_n <= 0 {
+    return
+  }
+  let now = now_ms()
+  // 先看间隔(绝大多数扫描到这里就返回,不必为每条会话算一遍进度聚合);
+  // 再看有没有传输 —— 两道门都过了才真的读盘。
+  if now - folder.local_audit_last_at < self.drift_interval_ms {
+    return
+  }
+  for _, session in folder.peers {
+    let active = aggregate_sync_progress(folder.id, session, now)
+    if active.pending > 0 || active.sending > 0 {
+      return
+    }
+  }
+  folder.local_audit_last_at = now
+  folder.local_audit_round = folder.local_audit_round + 1
+  let entries : Array[Entry] = []
+  for _, entry in folder.local_index {
+    entries.push(entry)
+  }
+  let candidates = local_audit_candidates(entries)
+  let samples = plan_local_samples(
+    candidates, self.drift_sample_n, folder.local_audit_round,
+  )
+  let findings : Array[DriftFinding] = []
+  let mut disk = 0
+  let mut unreadable = 0
+  for sample in samples {
+    match audit_one_sample(folder, sample) {
+      Some(finding) => {
+        if finding.kind == "unreadable" {
+          unreadable = unreadable + 1
+        } else {
+          disk = disk + 1
+        }
+        findings.push(finding)
+      }
+      None => ()
+    }
+  }
+  self.report_drift(folder, {
+    peer: "local",
+    round: folder.local_audit_round,
+    summary: {
+      candidates: candidates.length(),
+      sampled: samples.length(),
+      declared: 0,
+      disk,
+      unreadable,
+    },
+    findings,
+  })
+}
+
+///|
+/// 一轮审计的去向:计数行落日志,**真实检出**另落同步历史。
+///
+/// 计数行无条件打(哪怕 `sampled = 0`):没有它,「这一片舰队内容一致」与
+/// 「哨兵根本没跑起来」在日志里是同一副样子。检出明细另起行、按类别给
+/// WARN/DEBUG —— 盘读不出是常态(刚改完、正被移走),把它做成 WARN 只会训练
+/// 用户无视这个前缀。
+///
+/// 不走目录错误横幅:那条通道一个目录只有一个槽位、且下一轮干净扫描就清,而
+/// 扫描周期是秒级 —— 半小时一次的哨兵检出会在目录卡上闪一下就没。检出改记同步
+/// 历史的 `drift` 动作(前端「漂移审计」入口筛这个动作),跨重启可查;
+/// `unreadable` 不进历史(它不是漂移)。
+///
+/// 历史只记**新出现**的检出(与上一轮逐条比指纹):同一处不一致连续命中不重复
+/// 入库,否则一天 48 条把时间线填满。日志仍然每轮照打(排查要看「这一轮抽到了
+/// 什么」)。
+fn SessionActor::report_drift(
+  self : SessionActor,
+  folder : Folder,
+  report : DriftReport,
+) -> Unit {
+  let peer = report.peer
+  let device = if peer == "" || peer == "local" {
+    None
+  } else {
+    Some(peer)
+  }
+  let summary = report.summary
+  @log.info(
+    "audit folder={Folder} peer={Peer} round={Round} candidates={Candidates} sampled={Sampled} declared={Declared} disk={Disk} unreadable={Unreadable}",
+    [
+      Json::string(folder.id),
+      Json::string(peer),
+      Json::number(report.round.to_double()),
+      Json::number(summary.candidates.to_double()),
+      Json::number(summary.sampled.to_double()),
+      Json::number(summary.declared.to_double()),
+      Json::number(summary.disk.to_double()),
+      Json::number(summary.unreadable.to_double()),
+    ],
+  )
+  for finding in report.findings {
+    let slot_part = if finding.slot >= 0 {
+      " slot=\{finding.slot}"
+    } else {
+      ""
+    }
+    let line = "drift folder=\{folder.id} peer=\{peer} \{finding.kind} \{finding.path}\{slot_part}: \{finding.detail}"
+    if finding.kind == "unreadable" {
+      @log.debug(line, [])
+    } else {
+      @log.warn(line, [])
+    }
+  }
+  for finding in new_drift_findings(folder.drift_reported, report.findings) {
+    let direction = match device {
+      Some(_) => "remote"
+      None => "local"
+    }
+    self.record_history(
+      make_history(
+        ts=now_ms(),
+        folder_id=folder.id,
+        path=finding.path,
+        action="drift",
+        direction~,
+        device_id=device,
+        kind=Some(finding.kind),
+        slot=Some(finding.slot),
+        detail=Some(finding.detail),
+      ),
+    )
+  }
+  // 每轮整体替换:上一轮命中、这一轮没再出现在抽样里的检出要能被重新入库
+  // (它可能只是没被抽到,也可能真的修好了 —— 哨兵不假设前者)。
+  folder.drift_reported.clear()
+  for key, _ in drift_fingerprints(report.findings) {
+    folder.drift_reported.set(key, ())
+  }
+}
+
 ///|
 /// 一次索引批次的规划与执行。对应 Rust `Peer::on_peer_index` 的主循环;
 /// delete 分支比较「哪一侧的墓碑更新」而不是「本地是不是墓碑」—— 两侧都是
@@ -1870,6 +2171,12 @@ async fn SessionActor::execute_plan(
       push_outbound(session, Entries(entries=wire, full=false, relayed=false))
     }
   }
+  // 抽样审计(检查 A:宣告 vs 宣告)放在最后:此刻本轮的动作已全部应用完,
+  // `session.pending` 反映的是「还有文件没收齐」—— 正在收就不审,理由不是
+  // 「别跟传输抢盘」(A 不读盘),而是**在途期间两边的宣告各自都在动**:这一刻
+  // 拿到的对端索引可能比本机刚落地的内容旧,比出来的不等是时序假象而不是持久
+  // 分叉,而误报是哨兵最贵的失败(见 drift.mbt)。
+  self.maybe_run_declared_audit(folder, session, remote)
 }
 
 ///|

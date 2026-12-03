@@ -194,3 +194,9 @@ a sample it did not check.
 - Deferred, and blocked on the first real detection rather than on a date: repair policy, a
   sampling-rate knob in config, and cross-checking a third device. The UI/history surface was
   added on 2026-12-03 without changing the sampling or repair decisions.
+- **Two implementations, same two rounds** (as of 2026-12-03): Node in `src/drift.ts` with the
+  peer round in `src/peer.ts` and the local pass in `src/session-manager.ts`; MoonBit in
+  `moonbit/daemon/drift.mbt` with the same split (`execute_plan` tail / `do_scan` tail) and the same
+  history rows. They do not share a sampling RNG or a slot hash — rounds are per-process, so only
+  *what* is reported (and the `kind|path|slot|detail` fingerprint shape) has to agree. Rust has
+  neither check yet.
