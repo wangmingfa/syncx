@@ -1274,3 +1274,73 @@ async test "回溯清理:规则变更摘除活条目但保留墓碑" {
     let _ = handle.send(@daemon.Cmd::Shutdown)
   }
 }
+
+///|
+async test "actor: 同步历史(基线首扫不算新增;本地与远端落地各记一条)" {
+  let root = actor_fresh_root("history")
+  let _ = actor_write_file(root, "a.txt", "hello")
+  let spec = actor_make_spec(root)
+  let hist_dir = @fs.tmpdir(prefix="syncx-mb-actor-history-")
+  @async.with_task_group() <| group => {
+    let handle = @daemon.start_session_actor(
+      group,
+      "dev-a",
+      [spec],
+      history_dir=hist_dir,
+      history_max=100,
+    )
+    // ① 基线首扫:存量文件不算「新增」,历史应为空(Node baselinePending 同口径)
+    let _ = handle.send(@daemon.Cmd::ScanFolder("f1"))
+    let _ = handle.sync_snapshot()
+    assert_eq(@daemon.history_read(hist_dir, "f1", 100).length(), 0)
+    // ② 本地新文件 → 一条 local/add
+    let _ = actor_write_file(root, "b.txt", "world")
+    let _ = handle.send(@daemon.Cmd::ScanFolder("f1"))
+    let _ = handle.sync_snapshot()
+    let local_recs = @daemon.history_read(hist_dir, "f1", 100)
+    assert_eq(local_recs.length(), 1)
+    assert_eq(local_recs[0].path, "b.txt")
+    assert_eq(local_recs[0].action, "add")
+    assert_eq(local_recs[0].direction, "local")
+    // ③ 对端推来一个新文件 → 一条 remote/add,带设备 id 与耗时
+    let sink : @async.Queue[@daemon.Outbound] = @async.Queue(kind=Unbounded)
+    let _ = handle.send(
+      @daemon.Cmd::PeerOpen(folder="f1", remote_device_id="dev-b", sink~),
+    )
+    let _ = sink.get() // 首帧:索引指纹
+    let remote_entries : Array[@net.WireEntry] = [
+      actor_wire_entry("a.txt", "hello", [("dev-a", 1L)]),
+      actor_wire_entry("b.txt", "world", [("dev-a", 1L)]),
+      actor_wire_entry("c.txt", "from-b", [("dev-b", 1L)]),
+    ]
+    let _ = handle.send(
+      @daemon.Cmd::PeerMessage(
+        folder="f1",
+        remote_device_id="dev-b",
+        message=actor_index_message("f1", remote_entries, full=true),
+      ),
+    )
+    let _ = handle.send(@daemon.Cmd::ApplyPlan("f1"))
+    let request = match sink.get() {
+      BlockRequest(req) => req
+      _ => fail("应为 c.txt 的块请求")
+    }
+    let _ = handle.send(
+      @daemon.Cmd::PeerMessage(
+        folder="f1",
+        remote_device_id="dev-b",
+        message=actor_block_response("f1", "c.txt", request.hash, "from-b"),
+      ),
+    )
+    let _ = handle.sync_snapshot()
+    let all = @daemon.history_read(hist_dir, "f1", 100)
+    assert_eq(all.length(), 2)
+    assert_eq(all[1].path, "c.txt")
+    assert_eq(all[1].action, "add")
+    assert_eq(all[1].direction, "remote")
+    assert_eq(all[1].device_id, Some("dev-b"))
+    assert_true(all[1].duration_ms is Some(_))
+    let _ = handle.send(@daemon.Cmd::Shutdown)
+    ()
+  }
+}

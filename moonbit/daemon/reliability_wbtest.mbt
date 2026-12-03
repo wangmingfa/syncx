@@ -148,6 +148,7 @@ async test "reliability: 块请求超时重发,达上限后停止" {
     entry,
     local_entry: None,
     store,
+    started_at: 0,
   })
   let request = wb_request("file.txt")
   track_block_request(session, request, 1000)

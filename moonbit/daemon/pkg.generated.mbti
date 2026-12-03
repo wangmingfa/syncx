@@ -39,6 +39,8 @@ pub const GIT_REWRITE_TIMEOUT_MS : Int32 = 120_000
 
 pub const GIT_UNPUSHED_LIMIT : Int32 = 50
 
+pub const HISTORY_DEFAULT_MAX : Int32 = 2000
+
 pub const HOLIDAY_FETCH_TIMEOUT_MS : Int32 = 15_000
 
 pub const HOLIDAY_REFRESH_INTERVAL_MS : Int64 = 86400000
@@ -109,6 +111,20 @@ pub async fn hash_file_views(String) -> @core.FileViews
 
 pub fn head_read_absent() -> HeadRead
 
+pub async fn history_append(String, String, Array[HistoryRecord], Int32) -> Unit
+
+pub async fn history_clear(String, String) -> Unit
+
+pub fn history_file_name(String) -> String
+
+pub fn history_file_path(String, String) -> String
+
+pub fn history_filter(Array[HistoryRecord], direction? : String, device_id? : String, action? : String, query? : String) -> Array[HistoryRecord]
+
+pub fn history_page(Array[HistoryRecord], Int32) -> Array[HistoryRecord]
+
+pub async fn history_read(String, String, Int32) -> Array[HistoryRecord]
+
 pub fn index_fingerprint(Array[Entry]) -> String
 
 pub fn initial_fallback_suppressed(Int64, Int64, String, String) -> Bool
@@ -125,9 +141,11 @@ pub async fn list_recent_commits(String, limit? : Int32, skip? : Int32) -> Array
 
 pub async fn list_unpushed_commits(String, limit? : Int32) -> Array[GitCommitEntry]?
 
+pub fn make_history(ts~ : Int64, folder_id~ : String, path~ : String, action~ : String, direction~ : String, device_id? : String?, duration_ms? : Int64?, kind? : String?, slot? : Int32?, detail? : String?) -> HistoryRecord
+
 pub async fn mtime_ms(String) -> Int64?
 
-pub fn new_session_actor(String, Array[FolderSpec], on_git_notify? : async (@net.ControlMessage) -> Unit, holidays? : HolidayStore) -> SessionActor raise IndexStoreError
+pub fn new_session_actor(String, Array[FolderSpec], on_git_notify? : async (@net.ControlMessage) -> Unit, holidays? : HolidayStore, history_dir? : String, history_max? : Int32) -> SessionActor raise IndexStoreError
 
 pub fn normalize_path(String) -> String
 
@@ -173,7 +191,7 @@ pub fn split_ext(String) -> (String, String)
 
 pub fn start_fs_watch(@async.TaskGroup[Unit], ActorHandle, () -> Array[FsWatchFolder], FsWatchOptions) -> WatchStats
 
-pub fn start_session_actor(@async.TaskGroup[Unit], String, Array[FolderSpec], on_git_notify? : async (@net.ControlMessage) -> Unit, holidays? : HolidayStore) -> ActorHandle raise IndexStoreError
+pub fn start_session_actor(@async.TaskGroup[Unit], String, Array[FolderSpec], on_git_notify? : async (@net.ControlMessage) -> Unit, holidays? : HolidayStore, history_dir? : String, history_max? : Int32) -> ActorHandle raise IndexStoreError
 
 pub fn strip_co_authored_lines(String) -> String
 
@@ -420,6 +438,21 @@ pub enum HeadRead {
   Absent
   Error(String)
 }
+
+pub(all) struct HistoryRecord {
+  ts : Int64
+  folder_id : String
+  path : String
+  action : String
+  direction : String
+  device_id : String?
+  duration_ms : Int64?
+  kind : String?
+  slot : Int32?
+  detail : String?
+}
+pub fn HistoryRecord::from_json(@json.Json) -> Self?
+pub fn HistoryRecord::to_json(Self) -> @json.Json
 
 pub struct HolidayStore {
   config_dir : String

@@ -69,6 +69,8 @@ pub async fn handle_calendar_get(ApiOptions, @mocket.MocketEvent) -> &@mocket.Re
 
 pub async fn handle_calendar_override(ApiOptions, @mocket.MocketEvent) -> &@mocket.Responder
 
+pub async fn handle_clear_folder_history(ApiOptions, @mocket.MocketEvent) -> &@mocket.Responder
+
 pub async fn handle_delete_empty_dirs(ApiOptions, @mocket.MocketEvent) -> &@mocket.Responder
 
 pub async fn handle_delete_folder_version(ApiOptions, @mocket.MocketEvent) -> &@mocket.Responder
@@ -78,6 +80,8 @@ pub async fn handle_elevate_get(ApiOptions, @mocket.MocketEvent) -> &@mocket.Res
 pub async fn handle_elevate_post(ApiOptions, @mocket.MocketEvent) -> &@mocket.Responder
 
 pub async fn handle_folder_git_strip_co_authored(ApiOptions, @mocket.MocketEvent) -> &@mocket.Responder
+
+pub async fn handle_folder_history(ApiOptions, @mocket.MocketEvent) -> &@mocket.Responder
 
 pub async fn handle_folder_schedule(ApiOptions, @mocket.MocketEvent) -> &@mocket.Responder
 
@@ -104,6 +108,8 @@ pub async fn handle_git_push(ApiOptions, @mocket.MocketEvent) -> &@mocket.Respon
 pub async fn handle_git_strip_coauthored_unpushed(ApiOptions, @mocket.MocketEvent) -> &@mocket.Responder
 
 pub async fn handle_git_unpushed(ApiOptions, @mocket.MocketEvent) -> &@mocket.Responder
+
+pub async fn handle_global_history(ApiOptions, @mocket.MocketEvent) -> &@mocket.Responder
 
 pub async fn handle_list_devices(ApiOptions, @mocket.MocketEvent) -> &@mocket.Responder
 

@@ -8,7 +8,9 @@
  *     证明加密握手、能力协商与双向会话真的跑通了;
  *  2. A→B 与 B→A 各投一份确定性文件,两侧 sha256 一致 —— 验索引交换、块请求和落地;
  *  3. A 经 /api/direct/text 发一段带唯一标记的文本,B 的收件箱在时限内出现它 ——
- *     验直发控制消息、确认回执与收件箱落盘都跨后端可用。
+ *     验直发控制消息、确认回执与收件箱落盘都跨后端可用;
+ *  4. 两侧 /api/folders/history 都能查到「对端推来的那个文件」(direction=remote
+ *     且 deviceId 指向对端)—— 验同步历史的写入、落盘路径与查询接口三端同源。
  *
  * 用法(需先构建三后端产物):
  *   npm run smoke:backends -- node-moonbit
@@ -204,6 +206,24 @@ const run = async () => {
     return (snap.inbox ?? []).some((item) => item.kind === 'text' && (item.preview ?? '').includes(MARKER.slice(0, 8)));
   }, 40_000, '直发文本到达 B 收件箱');
   log('判据 3 通过:直发文本跨后端到达收件箱');
+
+  // 判据 4:同步历史(三端共用 <configDir>/history/*.jsonl)。B 侧记的是
+  // A 推来的文件(remote + A 的 deviceId),A 侧反之 —— 这条同时验了
+  // 「接收路径确实写了历史」和「历史接口读得到、设备归属不错」。
+  const historyHas = async (port, token, path, peerId) => {
+    const res = await api(port, `/api/folders/history?folderId=main&q=${encodeURIComponent(path)}`, token);
+    return (res.events ?? []).some(
+      (ev) => ev.path === path && ev.direction === 'remote' && ev.deviceId === peerId,
+    );
+  };
+  await waitFor(async () => {
+    const [x, y] = await Promise.all([
+      historyHas(CTRL_B, TOKEN_B, nameAB, aId.deviceId),
+      historyHas(CTRL_A, TOKEN_A, nameBA, bId.deviceId),
+    ]);
+    return x && y;
+  }, 40_000, '两侧同步历史记下对端推来的文件');
+  log('判据 4 通过:同步历史跨后端可读且设备归属正确');
   log(`全部通过:${pairName}`);
 };
 

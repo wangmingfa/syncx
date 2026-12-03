@@ -305,6 +305,9 @@ priv struct PendingReceive {
   local_entry : Entry?
   /// 磁盘中间态句柄:块到一块落一块,断线重连后从位图续传(见 partial.mbt)。
   store : PartialStore
+  /// 规划出这条接收的时刻:落盘时用它算同步耗时(只有真有传输起止的记录
+  /// 才带 durationMs,本机扫描的改动没有)。
+  started_at : Int64
 }
 
 ///|
@@ -392,6 +395,9 @@ priv struct Folder {
   git_watcher : GitWatcher
   /// 同步时段规则(None = 不设限;热重载就地更新,见 do_reconfigure)。
   mut schedule : @core.Schedule?
+  /// 基线扫描未跑完:首扫的存量文件不算「新增」,也不写同步历史 ——
+  /// 与 Node `baselinePending` 同口径(索引库本来是空的 = 基线)。
+  mut baseline_pending : Bool
 }
 
 ///|
@@ -426,6 +432,14 @@ pub struct SessionActor {
   /// 节假日日历仓库(装配层创建共享;「工作日/休息日」判定的数据源,
   /// 无数据时退化按星期几判 —— 见 daemon/holidays.mbt 三条硬约束)。
   holidays : HolidayStore
+  /// 同步历史的落盘目录(`<configDir>/history`;空串 = 未接历史,整条路径空转)。
+  /// 与另两个后端共用同一份 JSONL,见 history.mbt 的文件头。
+  priv history_dir : String
+  /// 每目录保留上限(config.historyMaxEvents,缺省 2000)。
+  priv history_max : Int32
+  /// 待落盘的历史记录:按命令攒批,命令结束由 flush_history 一次写盘 ——
+  /// 每条变更都开一次文件在慢盘(Android/PRoot)上是可感的同步拖慢。
+  priv mut history_pending : Array[HistoryRecord]
   /// 最近一次刷新的时段状态行与横幅(随 Snapshot/poll 刷新,publish 直读;
   /// 与 Node「判定只在后端做一份,前端只渲染」同口径)。
   priv mut schedule_rows : Array[ScheduleStateRow]
@@ -513,6 +527,7 @@ fn make_folder(spec : FolderSpec) -> Folder raise IndexStoreError {
     git_watcher: { root: spec.root, mode: spec.git_sync, last_hash: None, },
     schedule: spec.schedule,
     full_index_sent: Map([]),
+    baseline_pending: local_index.is_empty(),
   }
   // 装载期回溯清理(与 Node createFolderState / Rust load_index 同口径):
   // 硬忽略条目连墓碑一起断根,软忽略只摘活条目(墓碑是删除传播载体,保留),
@@ -584,6 +599,8 @@ pub fn new_session_actor(
   specs : Array[FolderSpec],
   on_git_notify~ : async (@net.ControlMessage) -> Unit = _ => (),
   holidays~ : HolidayStore = HolidayStore::new(""),
+  history_dir~ : String = "",
+  history_max~ : Int32 = HISTORY_DEFAULT_MAX,
 ) -> SessionActor raise IndexStoreError {
   let folders : Array[Folder] = []
   for spec in specs {
@@ -615,6 +632,9 @@ pub fn new_session_actor(
     schedule_tick: 0,
     local_zone: None,
     holidays,
+    history_dir,
+    history_max,
+    history_pending: [],
     schedule_rows: [],
     schedule_banner: None,
   }
@@ -638,8 +658,17 @@ pub fn start_session_actor(
   specs : Array[FolderSpec],
   on_git_notify~ : async (@net.ControlMessage) -> Unit = _ => (),
   holidays~ : HolidayStore = HolidayStore::new(""),
+  history_dir~ : String = "",
+  history_max~ : Int32 = HISTORY_DEFAULT_MAX,
 ) -> ActorHandle raise IndexStoreError {
-  let actor = new_session_actor(device_id, specs, on_git_notify~, holidays~)
+  let actor = new_session_actor(
+    device_id,
+    specs,
+    on_git_notify~,
+    holidays~,
+    history_dir~,
+    history_max~,
+  )
   let handle = actor.handle()
   group.spawn_bg(allow_failure=true) <| () => { actor.run() }
   // 周期泵:驱动重试到期 / 租约衰减 / 限速重放。actor 退出关队列后停止。
@@ -681,6 +710,8 @@ pub async fn SessionActor::run(self : SessionActor) -> Unit {
       }
     }
     self.publish()
+    // 同步历史按命令攒批:一条命令处理完落盘一次(见 history.mbt)。
+    self.flush_history()
   }
   // 通知所有发送端:actor 已退出(此后 send 返回 false)
   self.rx.close(clear=true)
@@ -831,14 +862,30 @@ async fn SessionActor::do_scan(
     if is_paused_path(folder, tomb.path) {
       continue
     }
-    folder.executor.apply_delete(folder.index, tomb.path, tomb) catch {
-      e =>
+    let landed = try {
+      folder.executor.apply_delete(folder.index, tomb.path, tomb)
+      true
+    } catch {
+      e => {
         @log.error("墓碑落地失败 {Path}: {Detail}", [
           Json::string(tomb.path),
           Json::string(@debug.to_string(e)),
         ])
+        false
+      }
     }
     folder.local_index.set(tomb.path, tomb)
+    if landed && !folder.baseline_pending {
+      self.record_history(
+        make_history(
+          ts=now_ms(),
+          folder_id=folder.id,
+          path=tomb.path,
+          action="delete",
+          direction="local",
+        ),
+      )
+    }
   }
   // 改动:重算条目并外推(文件在扫描后消失:下一轮按墓碑处理)
   let sends : Array[Entry] = []
@@ -846,6 +893,7 @@ async fn SessionActor::do_scan(
     if is_paused_path(folder, path) {
       continue // 冻结路径连本机改动也不外推
     }
+    let is_new = !folder.local_index.contains(path)
     let updated : Entry? = Some(
       folder.executor.apply_send(folder.index, path, self.device_id),
     ) catch {
@@ -855,6 +903,17 @@ async fn SessionActor::do_scan(
       Some(entry) => {
         folder.local_index.set(path, entry)
         sends.push(entry)
+        if !folder.baseline_pending {
+          self.record_history(
+            make_history(
+              ts=now_ms(),
+              folder_id=folder.id,
+              path~,
+              action=if is_new { "add" } else { "update" },
+              direction="local",
+            ),
+          )
+        }
       }
       None => ()
     }
@@ -873,6 +932,8 @@ async fn SessionActor::do_scan(
       }
     }
   }
+  // 基线结算:首扫跑完,后续扫描的改动才算「新增/修改」(Node 同口径)
+  folder.baseline_pending = false
   // git 提交检测挂扫描轮尾(与 Node checkGitCommits 同构):只处理启用了
   // 发送的模式;基线结算在 GitWatcher 内部 —— 首轮只记基线绝不重放历史,
   // 检测当轮推进基线,送达保证交给上层(镜像端的工作树/对端回执)。
@@ -1157,6 +1218,49 @@ fn SessionActor::do_drain_events(
     None => ()
   }
   let _ : Bool = reply.try_put(out) catch { _ => false }
+}
+
+///|
+/// 记一条同步历史。先攒在内存里,**不**直接开文件:一条命令(一次扫描、
+/// 一批接收)动辄上百条变更,逐条 append 在慢盘上是可感的同步拖慢。
+fn SessionActor::record_history(
+  self : SessionActor,
+  rec : HistoryRecord,
+) -> Unit {
+  if self.history_dir == "" {
+    return // 未接历史(单测里的裸 actor):整条路径空转
+  }
+  self.history_pending.push(rec)
+}
+
+///|
+/// 把攒下的记录按目录归并落盘(每条命令结束调用一次)。写失败只记日志 ——
+/// 历史是旁路,不该让同步本身失败。
+async fn SessionActor::flush_history(self : SessionActor) -> Unit {
+  if self.history_pending.length() == 0 {
+    return
+  }
+  let pending = self.history_pending
+  self.history_pending = []
+  // 按目录分组,同目录的记录合成一次 append(组内保持产生顺序)
+  let order : Array[String] = []
+  let grouped : Map[String, Array[HistoryRecord]] = Map([])
+  for rec in pending {
+    match grouped.get(rec.folder_id) {
+      Some(list) => list.push(rec)
+      None => {
+        grouped.set(rec.folder_id, [rec])
+        order.push(rec.folder_id)
+      }
+    }
+  }
+  for folder_id in order {
+    match grouped.get(folder_id) {
+      Some(list) =>
+        history_append(self.history_dir, folder_id, list, self.history_max)
+      None => ()
+    }
+  }
 }
 
 ///|
@@ -1554,6 +1658,16 @@ async fn SessionActor::execute_plan(
                   direction: "remote",
                   action: "delete",
                 })
+                self.record_history(
+                  make_history(
+                    ts=now_ms(),
+                    folder_id=folder.id,
+                    path~,
+                    action="delete",
+                    direction="remote",
+                    device_id=Some(session.remote_device_id),
+                  ),
+                )
               }
               None => ()
             }
@@ -1641,6 +1755,15 @@ async fn SessionActor::resolve_conflict(
         )
         folder.local_index.set(path, keep)
         session.events.push({ path, direction: "local", action: "conflict", })
+        self.record_history(
+          make_history(
+            ts=now_ms(),
+            folder_id=folder.id,
+            path~,
+            action="conflict",
+            direction="local",
+          ),
+        )
       }
       None => ()
     }
@@ -1694,6 +1817,15 @@ async fn SessionActor::resolve_conflict(
                 direction: "local",
                 action: "conflict",
               })
+              self.record_history(
+                make_history(
+                  ts=now_ms(),
+                  folder_id=folder.id,
+                  path~,
+                  action="conflict",
+                  direction="local",
+                ),
+              )
               handled = true
             }
             None => ()
@@ -1792,10 +1924,11 @@ async fn SessionActor::open_receive(
     entry: remote_entry,
     local_entry,
     store,
+    started_at: now_ms(),
   }
   if remote_entry.blocks.length() == 0 {
     // 空文件:无块可请求,立即落地(否则「新建空文件」永远不出现)
-    complete_receive(folder, session, path, pending)
+    self.complete_receive(folder, session, path, pending)
     return
   }
   session.pending.set(path, pending)
@@ -1976,7 +2109,7 @@ async fn SessionActor::on_block_response(
     self.traffic.add_received(data.length().to_int64())
   }
   if pending.store.is_full() {
-    complete_receive(folder, session, response.path, pending)
+    self.complete_receive(folder, session, response.path, pending)
   }
 }
 
@@ -1985,7 +2118,8 @@ async fn SessionActor::on_block_response(
 /// tmp → fsync → 验块 → rename 管线,再回读索引库同步内存索引。
 /// 落地失败也从 pending 摘除,但**中间态保留**(下次 open_receive 从位图续传,
 /// 或由扫描器按 TTL 回收)—— 半途而废的接收下一轮接着写。
-async fn complete_receive(
+async fn SessionActor::complete_receive(
+  self : SessionActor,
   folder : Folder,
   session : PeerSession,
   path : String,
@@ -2037,6 +2171,22 @@ async fn complete_receive(
     }
     let action = if is_new { "add" } else { "update" }
     session.events.push({ path, direction: "remote", action, })
+    // 历史里冲突单独成类:收件箱/冲突统计按它筛,混进 add/update 就分不出来
+    let recorded = match conflict_local {
+      Some(_) => "conflict"
+      None => action
+    }
+    self.record_history(
+      make_history(
+        ts=now_ms(),
+        folder_id=folder.id,
+        path~,
+        action=recorded,
+        direction="remote",
+        device_id=Some(session.remote_device_id),
+        duration_ms=Some(now_ms() - pending.started_at),
+      ),
+    )
     // 落地成功:tmp 已被 executor rename 带走,清掉 sidecar manifest
     remove_partial(pending.store.target_path())
   } catch {

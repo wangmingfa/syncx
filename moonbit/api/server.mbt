@@ -839,6 +839,13 @@ pub fn build_app(options : ApiOptions) -> @mocket.App {
   // 已认证面(过认证门)
   app.get("/api/status", _event => status_json(options))
   app.get("/api/folders", event => handle_list_folders(options, event))
+  // 同步历史(对齐 Node /api/folders/history、/api/history 与清空入口)。
+  // 数据与另两个后端共用 <configDir>/history/*.jsonl,见 api/history.mbt。
+  app.get("/api/folders/history", event => handle_folder_history(options, event))
+  app.get("/api/history", event => handle_global_history(options, event))
+  app.post("/api/folders/history/clear", event => {
+    handle_clear_folder_history(options, event)
+  })
   app.post("/api/folders", event => handle_add_folder(options, event))
   app.post("/api/pause", event => handle_pause(options, event))
   app.post("/api/folders/schedule", event => {

@@ -54,6 +54,16 @@
 用三个真 daemon 组合(node-moonbit / rust-moonbit / node-rust)环回实跑,
 每组均验两向 `binary1`/`direct1` 能力、双向文件逐字节同步与直发文本到达收件箱。
 
+## 同步记录(历史事件;ADR-0022 的检出面)
+
+- [x] **移植到 MoonBit 后端**(2026-12-03):`moonbit/daemon/history.mbt`(JSONL 存储,与
+      Node/Rust 共用同一份 `<configDir>/history/*.jsonl`;按命令攒批落盘、按文件大小轮转)
+      + 三条路由(`GET /api/folders/history`、`GET /api/history`、`POST /api/folders/history/clear`)。
+      记录点在扫描(本地 add/update/delete,索引库为空的首扫不算)与对端落地/删除/冲突
+      (带设备 id 与传输耗时)。真机侧由 `bench/cross-backend-smoke-bench.mjs` 判据 4 复验。
+- [ ] **同步周报 `/api/report/weekly`**(仅 MoonBit 缺):数据已就位,聚合口径照
+      `rust/crates/syncx-api/src/report.rs` 的 `aggregate`(7 个自然日、零活动目录也列、截断判定)。
+
 ## 中期(特色差异化)
 
 - [x] **端到端加密目录(不可信节点)**:允许挂一个「只存块、看不懂内容」的备份/中转节点,

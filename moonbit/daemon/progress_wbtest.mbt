@@ -67,6 +67,7 @@ async test "progress: pending/receiving 计数,接收行问句柄" {
     entry,
     local_entry: None,
     store,
+    started_at: 0,
   })
   let item = aggregate_sync_progress("f1", session, now_ms())
   assert_eq(item.folder, "f1")
@@ -167,6 +168,7 @@ async test "progress: 收发两方向同行呈现,零计数由上层过滤" {
     entry,
     local_entry: None,
     store,
+    started_at: 0,
   })
   mark_served(session, "b.txt", 0L, 40L, 100L, 70_000L)
   let item = aggregate_sync_progress("f1", session, 70_001L)

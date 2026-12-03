@@ -149,6 +149,9 @@ pub async fn run_start(args : StartArgs) -> Unit {
         emit(notify)
       },
       holidays=holiday_store,
+      // 同步历史:与 Node/Rust 同一份 JSONL(<configDir>/history),上限跟配置走
+      history_dir="\{config_dir}/history",
+      history_max=config.history_max_events(),
     ) catch {
       e => fatal("索引库打开失败:\{@daemon.IndexStoreError::to_text(e)}")
     }

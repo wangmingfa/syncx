@@ -117,7 +117,7 @@ MoonBit 三个 Release 资产永远同版本号,tag(`v*`)一次触发三条 work
 | core | formatVersion 闸门、config 逐字段清洗、schedule、版本向量、传输规划、忽略规则、CDC 分块、冲突命名、file_kind;fixtures 读盘对拍(与 Rust 共享同一批 golden) |
 | net | wire 协议、设备身份 + 握手(mooncry 加密,官方向量对拍)、帧信封(AES-256-GCM 文本/二进制,与 Node 逐字节对拍)、数据面二进制翻译(索引/块响应,对端宣告 `binary1` 才用)、mDNS 发现、peer WS 传输层(两阶段握手、64MB 闸门) |
 | daemon | 索引存储、扫描/执行引擎、索引指纹、git 集成、actor 会话循环、断点续传(PartialStore)、块重试/发送窗口/限速 |
-| api | /health、/api/status、auth 会话票据(scrypt + HMAC)、folders/pause/devices/shutdown、dist/web 静态服务、/api/events WS 状态推送(差异驱动 + 30s ping) |
+| api | /health、/api/status、auth 会话票据(scrypt + HMAC)、folders/pause/devices/shutdown、同步记录(/api/history、/api/folders/history)、dist/web 静态服务、/api/events WS 状态推送(差异驱动 + 30s ping) |
 | cli | 主入口组装(参数面/ConfigStore/启动编排/update-swap 分发,冒烟通过)、GitHub Releases 自更新(资产名 syncx-mbt-v*,看门狗换入/回滚) |
 | 发布 | moonbit-release.yml(6 原生 runner,资产名带 mbt 标识)+ 前端 runtime 枚举 + pack:local --backend |
 
@@ -126,6 +126,9 @@ MoonBit 三个 Release 资产永远同版本号,tag(`v*`)一次触发三条 work
 - ~~**帧加密信封**~~ **2026-11-27 已落地**:`net/envelope.mbt` 实现了与 `src/net/wire.ts` 同形的 AES-256-GCM 文本信封(`{"type":"enc",iv,tag,data}`,标准 base64),`PeerServer::send_message` / `PeerClient::send_message` 出站加密、`handle_text` / `recv_message` / `run` 入站解密;解密失败按 Node 口径**丢弃该帧、不断链**(`on_error` 记一行)。密钥来自握手产物(`session_key`,32 字节),`Plain` 回环模式无密钥时继续明文。跨语言契约由固定 key/iv 的 fixture 钉住:MoonBit 既解开 Node 的密文,又能用同一组 key/iv 重新封出**逐字节相同**的字节(`moonbit/net/envelope_fixture.mbt` + `moonbit/scripts/gen-envelope-fixture.mjs`)。
 - ~~**二进制信封(数据面接线)**~~ **2026-11-27 已落地**:`net/envelope.mbt` 的 `encode_binary_frame` / `decode_binary_frame` 按 `iv(12)|tag(16)|[版本][kind][头长 u32 BE][头 JSON][body]` 实现;新增 `net/dataframe.mbt` 做**翻译**:发送侧遇到 `binary1` 对端就把索引/块响应编成二进制帧(裸 body,免两次 base64,线体积从 ≈1.78 倍降到 ≈1.0 倍),接收侧把二进制帧翻译回与文本路径**等价**的 `WireMessage`,所以 daemon/actor 层不必区分两种信封。`peer_caps()` 已把 `binary1` **加回** —— 能力与实现对齐后才宣告。跨语言契约同样逐字节对拍(Node 的 `encodeIndex` + `encodeBinaryFrameWithIv` 生成索引帧与块响应帧)。仍留一处冗余:索引 payload 在 actor 层已是 base64 字符串,net 层为拿裸字节再解一次;要让 actor 直吃 `Bytes` 需改 `WireBlockResponse`,留待后续。
 - ~~**直发(ADR-0028)**~~ **2026-11-27 已落地,三后端功能对齐**(除 zip 打包与另存 saveTo 按能力声明回 503):`moonbit/direct/` 状态机(分片账本/累积 ack/断点续传/离线排队/收件箱,persist 三件套键序与 Node 逐字对齐)、`moonbit/api/direct.mbt` 的 8 条 `/api/direct` 路由(查询串手动解析,防 mocket 折叠重复 `deviceIds`)、cliapp 装配(`DirectChannels` 现取通道表 + 入站**串行泵**,处理顺序与 Node 单线程一致;`direct1` 随之宣告)。线上格式由 Node 生成的 fixture 三方钉住:六类控制消息解码 → 重编码**逐字节还原**(`moonbit/scripts/gen-direct-fixture.mjs` 吃 Rust 侧同一份 `direct-wire.json`)。`/api/status` 现在带 `direct` 字段,前端发送/收件箱入口对 MoonBit 后端开放。
+- ~~**同步记录(/api/history)**~~ **2026-12-03 已落地**:`daemon/history.mbt` 与 Node/Rust **共用同一份** `<configDir>/history/*.jsonl`(文件名转义、键名、缺省字段省略逐字对齐,换后端历史不丢);写侧按命令攒批(每次 dispatch 结束落盘一次)、按文件大小轮转,读侧跳过坏行并按保留上限截断;路由补齐 `GET /api/folders/history`、`GET /api/history`(补 `folderPath`)与 `POST /api/folders/history/clear`,参数校验与统计口径(total/matched/oldestTs/maxRetention)照 Node。记录点:扫描的本地 add/update/delete(索引库为空的首扫不算,对齐 `baselinePending`)、对端落地(带设备 id 与耗时)、对端删除与冲突。
+- **同步周报** `/api/report/weekly`:数据已就位(上面那份历史),缺的是 7 个自然日的本地时区聚合层。
+- **服务端渲染的 `/history` 页**:Node/Rust 有(无 JS 环境的 fallback 表格);MoonBit 的 api 层本就没有其它 fallback 页面(`/versions` 等同样只有 JSON 面),按同一口径留缺。
 - **中转(ADR-0014 relay)**:`relayed` 字段已在 wire 里(未知字段照旧忽略),但没有「落地后再转发给同目录其它对端」那一层。
 - **磁盘空间守卫**:接收前预估本轮净需求、不够就整轮拦下并等空间恢复重放。
 - **认领台账**:同设备多连接的接收单飞去重(ADR「双落地静默分叉修复」的接收侧那半)。当前每目录每设备至多一条会话,所以碰不到,但这与 Node/Rust 的口径不一致(见 `daemon/actor.mbt` 文件头与 1758 行的 TODO)。
