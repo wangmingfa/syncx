@@ -106,7 +106,7 @@ fn actor_wire_entry(
 }
 
 ///|
-/// 组一条 Index 消息(与驱动层同一编码路径:encodeIndex → base64)。
+/// 组一条 Index 消息(与驱动层同一编码路径:encodeIndex → 裸字节)。
 fn actor_index_message(
   folder : String,
   entries : Array[@net.WireEntry],
@@ -115,7 +115,7 @@ fn actor_index_message(
   let body = @net.encode_index(entries)
   @net.WireMessage::Index(
     folder~,
-    payload=@base64.encode(@utf8.encode(body)),
+    payload=@utf8.encode(body),
     full=Some(full),
     relayed=None,
   )
@@ -134,7 +134,7 @@ fn actor_block_response(
     path,
     block_index: 0L,
     hash,
-    data: @base64.encode(@utf8.encode(content)),
+    data: @utf8.encode(content),
     cdc: None,
   })
 }
@@ -521,7 +521,7 @@ fn actor_outbound_to_wire(
     Entries(entries~, full~, relayed~) =>
       @net.WireMessage::Index(
         folder~,
-        payload=@base64.encode(@utf8.encode(@net.encode_index(entries))),
+        payload=@utf8.encode(@net.encode_index(entries)),
         full=Some(full),
         relayed=Some(relayed),
       )

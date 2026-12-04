@@ -399,7 +399,7 @@ pub(all) struct WireBlockResponse {
   path : String
   block_index : Int64
   hash : String
-  data : String
+  data : Bytes
   cdc : Bool?
 }
 pub fn WireBlockResponse::equal(Self, Self) -> Bool
@@ -429,7 +429,7 @@ pub fn WireEntry::to_repr(Self) -> @debug.Repr
 
 #derive(Eq, @debug.Debug)
 pub(all) enum WireMessage {
-  Index(folder~ : String, payload~ : String, full~ : Bool?, relayed~ : Bool?)
+  Index(folder~ : String, payload~ : Bytes, full~ : Bool?, relayed~ : Bool?)
   IndexFingerprint(folder~ : String, fingerprint~ : String)
   IndexAck(folder~ : String)
   IndexRequest(folder~ : String)

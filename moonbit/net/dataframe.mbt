@@ -9,8 +9,8 @@
 /// 分工与 Node `src/net/wire.ts` 的 `encodeIndexFrame` / `sendBlockResponse`
 /// 一致:只换**编码方式**,不换语义 —— 帧头里放定位用的元数据,body 放裸字节。
 /// 接收侧解出来后翻译成与文本路径**等价**的 `WireMessage`,所以 actor/daemon
-/// 层完全不必知道对端用的是哪种信封(这一步的代价是入站多做一次 base64,
-/// 换来线体积降 44%;要让 actor 直吃 `Bytes` 需改 `WireBlockResponse`,留待后续)。
+/// 层完全不必知道对端用的是哪种信封。`WireMessage` 的数据体本就是裸字节,
+/// 二进制帧直接透传,不再「解 base64 → 翻译 → 再编 base64」。
 ///
 /// 帧种类编号与 Node `BINARY_KIND_TO_BYTE`、Rust `BinaryFrameKind` 同值 ——
 /// 1 块响应、2 索引、3 直发文件分片。
@@ -81,8 +81,8 @@ pub fn seal_data_frame(
 ) -> Bytes? {
   match message {
     Index(folder~, payload~, full~, relayed~) => {
-      // payload 是 base64(索引 JSON):二进制路径要的是原始字节
-      let body = @base64.decode(payload) catch { _ => return None }
+      // payload 已是索引 JSON 裸字节:二进制帧的 body 就是它
+      let body = payload
       let header : Map[String, Json] = Map([])
       set_str(header, "folder", folder)
       header.set("full", Json::boolean(full == Some(true)))
@@ -90,7 +90,7 @@ pub fn seal_data_frame(
       encode_binary_frame_at(key, BINARY_KIND_INDEX, header, body, iv)
     }
     BlockResponse(folder~, payload~) => {
-      let body = @base64.decode(payload.data) catch { _ => return None }
+      let body = payload.data
       let header : Map[String, Json] = Map([])
       set_str(header, "folder", folder)
       set_str(header, "deviceId", payload.device_id)
@@ -123,7 +123,7 @@ fn encode_binary_frame_at(
 ///|
 /// 把数据面消息编成二进制帧(iv 取系统熵源)。
 ///
-/// 编不成(消息不是数据面 / body 的 base64 坏了 / 熵源不可用)返回 None,
+/// 编不成(消息不是数据面 / 熵源不可用)返回 None,
 /// 调用方回落文本信封 —— **不能**在这里抛错:发送路径上的一个可降级问题
 /// 不该让整条连接的动作失败。
 pub fn encode_data_frame(
@@ -176,7 +176,7 @@ pub fn decode_inbound_binary(
       Data(
         Index(
           folder=folder,
-          payload=@base64.encode(decoded.body),
+          payload=decoded.body,
           full=Some(header_bool(decoded.header, "full")),
           relayed=Some(header_bool(decoded.header, "relayed")),
         ),
@@ -195,7 +195,7 @@ pub fn decode_inbound_binary(
             path: header_text(decoded.header, "path"),
             block_index,
             hash: header_text(decoded.header, "hash"),
-            data: @base64.encode(decoded.body),
+            data: decoded.body,
             cdc: Some(header_bool(decoded.header, "cdc")),
           },
         ),

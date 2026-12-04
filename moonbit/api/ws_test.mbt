@@ -83,7 +83,7 @@ fn ws_index_message(
   let body = @net.encode_index(entries)
   @net.WireMessage::Index(
     folder~,
-    payload=@base64.encode(@utf8.encode(body)),
+    payload=@utf8.encode(body),
     full=Some(true),
     relayed=None,
   )
@@ -102,7 +102,7 @@ fn ws_block_response(
     path,
     block_index: 0L,
     hash,
-    data: @base64.encode(@utf8.encode(content)),
+    data: @utf8.encode(content),
     cdc: None,
   })
 }

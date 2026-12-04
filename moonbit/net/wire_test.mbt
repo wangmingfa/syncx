@@ -10,11 +10,11 @@ test "wire: 顶层消息往返" {
   let msgs : Array[@net.WireMessage] = [
     @net.Index(
       folder="/data",
-      payload="W10=",
+      payload=b"[]",
       full=Some(true),
       relayed=Some(false),
     ),
-    @net.Index(folder="/data", payload="W10=", full=None, relayed=None),
+    @net.Index(folder="/data", payload=b"[]", full=None, relayed=None),
     @net.IndexFingerprint(folder="/data", fingerprint="sha256:abc"),
     @net.IndexAck(folder="/data"),
     @net.IndexRequest(folder="/data"),
@@ -31,7 +31,7 @@ test "wire: 顶层消息往返" {
       path: "a.txt",
       block_index: 3,
       hash: "h1",
-      data: "aGVsbG8=",
+      data: b"hello",
       cdc: None,
     }),
     @net.Control(
@@ -241,39 +241,39 @@ test "wire: 控制面消息往返" {
 test "wire: index 的 full 缺省按增量(golden)" {
   // 显式全量:与 Rust serde 输出逐字节一致
   let full = @net.decode_wire_message(
-    "{\"type\":\"index\",\"folder\":\"/x\",\"payload\":\"[]\",\"full\":true}",
+    "{\"type\":\"index\",\"folder\":\"/x\",\"payload\":\"W10=\",\"full\":true}",
   )
   assert_eq(
     full,
-    @net.Index(folder="/x", payload="[]", full=Some(true), relayed=None),
+    @net.Index(folder="/x", payload=b"[]", full=Some(true), relayed=None),
   )
   assert_true(full.is_full_index())
   // 缺省(旧版对端):按增量,绝不能按全量
   let incremental = @net.decode_wire_message(
-    "{\"type\":\"index\",\"folder\":\"/x\",\"payload\":\"[]\"}",
+    "{\"type\":\"index\",\"folder\":\"/x\",\"payload\":\"W10=\"}",
   )
   assert_eq(
     incremental,
-    @net.Index(folder="/x", payload="[]", full=None, relayed=None),
+    @net.Index(folder="/x", payload=b"[]", full=None, relayed=None),
   )
   assert_true(!incremental.is_full_index())
   // Some(false) 也是增量
   let explicit = @net.Index(
     folder="/x",
-    payload="[]",
+    payload=b"[]",
     full=Some(false),
     relayed=None,
   )
   assert_true(!explicit.is_full_index())
   // 缺省序列化时 "full" 键整个不出现 —— 发 null 会让旧对端走进非预期分支
   let text = @net.encode_wire_message(
-    @net.Index(folder="/x", payload="[]", full=None, relayed=None),
+    @net.Index(folder="/x", payload=b"[]", full=None, relayed=None),
   )
   assert_true(!text.contains("\"full\""))
   assert_true(!text.contains("\"relayed\""))
   // 显式 Some(true) 时键必须在
   let text = @net.encode_wire_message(
-    @net.Index(folder="/x", payload="[]", full=Some(true), relayed=None),
+    @net.Index(folder="/x", payload=b"[]", full=Some(true), relayed=None),
   )
   assert_true(text.contains("\"full\":true"))
 }
@@ -332,7 +332,7 @@ test "wire: 块请求与块响应(golden)" {
       path: "a.txt",
       block_index: 0,
       hash: "h1",
-      data: "aGVsbG8=",
+      data: b"hello",
       cdc: None,
     }),
   )
@@ -345,7 +345,7 @@ test "wire: 块请求与块响应(golden)" {
     path: "a.txt",
     block_index: 0,
     hash: "h1",
-    data: "aGVsbG8=",
+    data: b"hello",
     cdc: Some(true),
   })
   let text = @net.encode_wire_message(with_cdc)
@@ -457,7 +457,7 @@ test "wire: 畸形消息抛错" {
     // 必填字段缺失
      "{\"type\":\"index\"}",
     // 字段类型不对(full 是字符串)
-     "{\"type\":\"index\",\"folder\":\"/x\",\"payload\":\"[]\",\"full\":\"yes\"}",
+     "{\"type\":\"index\",\"folder\":\"/x\",\"payload\":\"W10=\",\"full\":\"yes\"}",
     // 未知 kind
      "{\"type\":\"control\",\"payload\":{\"kind\":\"from-the-future\"}}",
     // payload 缺失

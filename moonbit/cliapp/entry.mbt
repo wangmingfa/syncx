@@ -947,7 +947,7 @@ fn outbound_to_wire(
     Entries(entries~, full~, relayed~) =>
       @net.WireMessage::Index(
         folder~,
-        payload=@base64.encode(@utf8.encode(@net.encode_index(entries))),
+        payload=@utf8.encode(@net.encode_index(entries)),
         full=Some(full),
         relayed=Some(relayed),
       )

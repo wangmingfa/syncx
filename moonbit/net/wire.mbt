@@ -71,6 +71,16 @@ fn req_str(map : Map[String, Json], key : String) -> String raise WireError {
 }
 
 ///|
+/// 取必填 base64 字段并还原为裸字节。只在文本信封的解码边界调用一次:
+/// 二进制帧的 body 本来就是裸字节,不经过这里(否则就是白解一次)。
+fn req_b64(map : Map[String, Json], key : String) -> Bytes raise WireError {
+  let text = req_str(map, key)
+  @base64.decode(text) catch {
+    _ => raise Malformed("字段 \{key} 不是合法 base64")
+  }
+}
+
+///|
 /// 取可缺省 String;缺失 → None,出现但非字符串 → Malformed。
 fn opt_str(map : Map[String, Json], key : String) -> String? raise WireError {
   match map.get(key) {
@@ -557,9 +567,9 @@ pub extend WireBlockRequest with Eq::{equal, not_equal}
 pub extend WireBlockRequest with @moonbitlang/core/debug.Debug::{to_repr}
 
 ///|
-/// 文本信封里的块响应(块数据 base64)。单独定义而不是复用未来 core 的
-/// BlockResponse,因为线上形态不同:core 的版本是文件系统视角(Bytes),
-/// 这里是线上视角(data: String,base64)。`cdc` 缺省时整个键不出现 ——
+/// 块响应。数据体在内存里是裸字节 `Bytes`:文本信封上线时才 base64 一次,
+/// 二进制帧直接把 `data` 当 body(与 Node/Rust 的线上形态一致)。
+/// `cdc` 缺省时整个键不出现 ——
 /// Node 侧是 `cdc?: boolean` + `...(cdc === true ? {cdc: true} : {})`,
 /// 发 `null` 会让旧对端的 `typeof` 判断走进非预期分支。
 #derive(Eq, Debug)
@@ -570,7 +580,7 @@ pub(all) struct WireBlockResponse {
   /// blockIndex
   block_index : Int64
   hash : String
-  data : String
+  data : Bytes
   cdc : Bool?
 }
 
@@ -620,7 +630,7 @@ pub fn WireBlockResponse::to_json(self : WireBlockResponse) -> Json {
   set_str(map, "path", self.path)
   set_opt_u64(map, "blockIndex", Some(self.block_index))
   set_str(map, "hash", self.hash)
-  set_str(map, "data", self.data)
+  set_str(map, "data", @base64.encode(self.data))
   set_opt_bool(map, "cdc", self.cdc)
   Json::object(map)
 }
@@ -641,7 +651,7 @@ fn WireBlockResponse::from_map(
     path: req_str(obj, "path"),
     block_index: req_u64(obj, "blockIndex"),
     hash: req_str(obj, "hash"),
-    data: req_str(obj, "data"),
+    data: req_b64(obj, "data"),
     cdc: opt_bool(obj, "cdc"),
   }
 }
@@ -1764,8 +1774,9 @@ fn ControlMessage::from_map(
 pub(all) enum WireMessage {
   Index(
     folder~ : String,
-    /// 索引条目清单的 JSON(base64 后的字符串;二进制信封里是裸 body)
-    payload~ : String,
+    /// 索引条目清单的 JSON 裸字节;文本信封上线时 base64 一次,
+    /// 二进制帧直接作为 body
+    payload~ : Bytes,
     /// true = 本机索引的完整快照;缺省/Some(false) = 仅本轮改动
     full~ : Bool?,
     relayed~ : Bool?
@@ -1803,7 +1814,7 @@ pub fn WireMessage::to_json(self : WireMessage) -> Json {
       let map : Map[String, Json] = Map([])
       set_str(map, "type", "index")
       set_str(map, "folder", folder)
-      set_str(map, "payload", payload)
+      set_str(map, "payload", @base64.encode(payload))
       set_opt_bool(map, "full", full)
       set_opt_bool(map, "relayed", relayed)
       Json::object(map)
@@ -1857,7 +1868,7 @@ pub fn WireMessage::from_json(value : Json) -> WireMessage raise WireError {
     "index" =>
       Index(
         folder=req_str(obj, "folder"),
-        payload=req_str(obj, "payload"),
+        payload=req_b64(obj, "payload"),
         full=opt_bool(obj, "full"),
         relayed=opt_bool(obj, "relayed"),
       )

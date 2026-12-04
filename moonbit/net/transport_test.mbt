@@ -162,7 +162,7 @@ async test "回环:Hello 注册 + wire 消息往返" {
       @net.Control(payload=@net.make_hello("TESTDEVICE01", None, None)),
     )
     client.send_message(
-      @net.Index(folder="/data", payload="W10=", full=None, relayed=None),
+      @net.Index(folder="/data", payload=b"[]", full=None, relayed=None),
     )
     // 出站方向:Index 触发服务端回 IndexAck
     let reply = recv_message_timeout(client) catch { _ => panic() }
@@ -209,9 +209,9 @@ async test "回环:1MB 文本信封往返(WS 分片与帧边界)" {
     client.send_message(
       @net.Control(payload=@net.make_hello("BIGDEV", None, None)),
     )
-    // 768KB 原始字节 → base64 恰好 1MB 文本载荷
-    let data = @base64.encode(pattern_bytes(768 * 1024))
-    assert_eq(data.length(), 1024 * 1024)
+    // 768KB 裸字节 → 文本信封里 base64 恰好 1MB(Plain 模式没有二进制帧)
+    let data = pattern_bytes(768 * 1024)
+    assert_eq(@base64.encode(data).length(), 1024 * 1024)
     let response : @net.WireBlockResponse = {
       device_id: "BIGDEV",
       path: "big.bin",
@@ -266,7 +266,7 @@ async test "回环:1MB 块响应走二进制信封往返" {
       path: "big.bin",
       block_index: 7L,
       hash: "deadbeef",
-      data: @base64.encode(data),
+      data,
       cdc: None,
     }
     client.send_message(@net.BlockResponse(folder="/f1", payload=response))
@@ -277,7 +277,7 @@ async test "回环:1MB 块响应走二进制信封往返" {
         // 服务端原样回:路径/块号/哈希不变,body 逐字节相同
         assert_eq(payload.path, "big.bin")
         assert_eq(payload.block_index, 7L)
-        assert_eq(payload.data, @base64.encode(data))
+        assert_eq(payload.data, data)
       }
       _ => panic()
     }
@@ -308,7 +308,7 @@ async test "畸形消息丢弃但连接存活" {
     client.send_text("{ not json")
     // 随后的合法消息仍能到达并触发回声
     client.send_message(
-      @net.Index(folder="/ok", payload="[]", full=None, relayed=None),
+      @net.Index(folder="/ok", payload=b"[]", full=None, relayed=None),
     )
     let reply = recv_message_timeout(client) catch { _ => panic() }
     assert_true(reply is Some(@net.IndexAck(folder="/ok")))
@@ -335,7 +335,7 @@ async test "Plain 模式首条非 Hello:连接被忽略" {
     )
     // 首条不是 hello:连接进入 Dead,后续一切消息被忽略
     client.send_message(
-      @net.Index(folder="/x", payload="[]", full=None, relayed=None),
+      @net.Index(folder="/x", payload=b"[]", full=None, relayed=None),
     )
     client.send_message(
       @net.Control(payload=@net.make_hello("LATEDEV", None, None)),
@@ -381,7 +381,7 @@ async test "ping-pong:链路存活" {
       // 每轮留出窗口:ping 任务(100ms 后发 ping)必须在轮次跨度内被调度
       @async.sleep(50)
       client.send_message(
-        @net.Index(folder="/ping", payload="[]", full=None, relayed=None),
+        @net.Index(folder="/ping", payload=b"[]", full=None, relayed=None),
       )
       let reply = recv_message_timeout(client) catch { _ => panic() }
       assert_true(reply is Some(@net.IndexAck(folder="/ping")))
@@ -555,7 +555,7 @@ async test "出站闸门:未注册设备与超限帧" {
     assert_true(!sent_ok)
     // 拒收后连接仍可用
     client.send_message(
-      @net.Index(folder="/after", payload="[]", full=None, relayed=None),
+      @net.Index(folder="/after", payload=b"[]", full=None, relayed=None),
     )
     let reply = recv_message_timeout(client) catch { _ => panic() }
     assert_true(reply is Some(@net.IndexAck(folder="/after")))

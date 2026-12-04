@@ -1602,7 +1602,7 @@ async fn SessionActor::do_peer_message(
   }
   match message {
     Index(payload~, full~, relayed~, ..) =>
-      // 索引体:base64 → JSON → 条目。线上数据不可信,畸形整条丢弃。
+      // 索引体:裸字节 → JSON → 条目。线上数据不可信,畸形整条丢弃。
       match decode_index_payload(payload) {
         Some(entries) => {
           // 增量轮次绝不清在途接收(「消息里没提到」≠「对端没有了」);
@@ -1648,10 +1648,10 @@ async fn SessionActor::do_peer_message(
 }
 
 ///|
-/// base64 索引载荷 → 条目;任何一环失败都返回 None(丢弃整条消息)。
-fn decode_index_payload(payload : String) -> Array[@net.WireEntry]? {
+/// 裸字节索引载荷 → 条目;任何一环失败都返回 None(丢弃整条消息)。
+fn decode_index_payload(payload : Bytes) -> Array[@net.WireEntry]? {
   try {
-    let body = @utf8.decode_lossy(@base64.decode(payload))
+    let body = @utf8.decode_lossy(payload)
     Some(@net.decode_index(body))
   } catch {
     _ => None
@@ -2578,11 +2578,8 @@ async fn SessionActor::on_block_response(
   if response.hash != expected {
     return
   }
-  let decoded : Bytes? = Some(@base64.decode(response.data)) catch { _ => None }
-  let data = match decoded {
-    Some(d) => d
-    None => return
-  }
+  // 文本信封在 wire 层已解码一次,二进制帧本就是裸字节,这里直接拿到 data
+  let data = response.data
   // 长度上限闸(对齐 Node:超大响应直接丢弃,避免哈希前先撑爆内存):
   // CDC 块 ≤ CDC_MAX_CHUNK,定长块 ≤ BLOCK_SIZE;精确长度由 append 复核
   let cap = if pending.store.cdc {
@@ -2898,7 +2895,7 @@ async fn SessionActor::serve_block(
           path: request.path,
           block_index: serve.slot.to_int64(),
           hash: serve.expected,
-          data: @base64.encode(bytes),
+          data: bytes,
           cdc: if serve.cdc {
             Some(true)
           } else {

@@ -21,8 +21,8 @@
 ///
 /// 两种信封都已接进收发路径:`net/dataframe.mbt` 负责对端宣告 `binary1` 时
 /// 把索引/块响应等二进制帧翻译回等价 `WireMessage`,`peer_caps()` 随之宣告
-/// `binary1`。索引 payload 目前在 actor 层仍多一次 base64 编码,彻底省掉需
-/// 让 `WireBlockResponse` 直吃 `Bytes`。
+/// `binary1`。`WireMessage` 的数据体是裸字节:base64 只在文本信封边界出现一次,
+/// 二进制帧不编码也不解码。
 
 ///|
 /// AES-GCM 的 nonce 长度(位):96 位是 GCM 的标准形态,Node `randomBytes(12)`

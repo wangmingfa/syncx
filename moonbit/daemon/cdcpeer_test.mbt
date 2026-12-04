@@ -174,7 +174,7 @@ async test "cdc 接收: 本地预填差集,只对变化槽位发请求" {
             path: "big.bin",
             block_index: slot.to_int64(),
             hash: cdh2[slot],
-            data: @base64.encode(cdc_chunk(v2, clens2, slot)),
+            data: cdc_chunk(v2, clens2, slot),
             cdc: Some(true),
           }),
         ),
@@ -326,7 +326,7 @@ async test "cdc 供应: 按前缀和供块回填真实哈希,无视图与墓碑�
         // 回填真实哈希(= cdh[slot]),不是 request.hash 的回显
         assert_eq(resp.hash, cdh1[slot])
         assert_eq(resp.cdc, Some(true))
-        assert_eq(@base64.decode(resp.data), cdc_chunk(v1, clens1, slot))
+        assert_eq(resp.data, cdc_chunk(v1, clens1, slot))
       }
       _ => fail("应为块响应")
     }
@@ -462,7 +462,7 @@ async test "cdc 接收: 越界 / 哈希不符 / 超长响应被拒,不污染中�
           path: "big.bin",
           block_index: cdh2.length().to_int64(),
           hash: first.hash,
-          data: @base64.encode(cdc_chunk(v2, clens2, slot)),
+          data: cdc_chunk(v2, clens2, slot),
           cdc: Some(true),
         }),
       ),
@@ -477,7 +477,7 @@ async test "cdc 接收: 越界 / 哈希不符 / 超长响应被拒,不污染中�
           path: "big.bin",
           block_index: first.block_index,
           hash: "not-the-expected-hash",
-          data: @base64.encode(cdc_chunk(v2, clens2, slot)),
+          data: cdc_chunk(v2, clens2, slot),
           cdc: Some(true),
         }),
       ),
@@ -496,7 +496,7 @@ async test "cdc 接收: 越界 / 哈希不符 / 超长响应被拒,不污染中�
           path: "big.bin",
           block_index: first.block_index,
           hash: first.hash,
-          data: @base64.encode(cdc_bytes(oversized)),
+          data: cdc_bytes(oversized),
           cdc: Some(true),
         }),
       ),
@@ -517,7 +517,7 @@ async test "cdc 接收: 越界 / 哈希不符 / 超长响应被拒,不污染中�
             path: "big.bin",
             block_index: got[i].block_index,
             hash: cdh2[s],
-            data: @base64.encode(cdc_chunk(v2, clens2, s)),
+            data: cdc_chunk(v2, clens2, s),
             cdc: Some(true),
           }),
         ),

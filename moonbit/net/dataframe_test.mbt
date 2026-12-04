@@ -36,8 +36,8 @@ test "dataframe: 与 Node 对拍(索引帧)" {
   match message {
     Index(folder~, payload~, full~, relayed~) => {
       assert_eq(folder, "/shared/docs")
-      // body 是裸索引 JSON;消息层看到的是等价的 base64(文本路径同形)
-      assert_eq(payload, @base64.encode(body))
+      // 索引 JSON 裸字节直接传到消息层,不再多绕一次 base64
+      assert_eq(payload, body)
       assert_eq(full, Some(true))
       assert_eq(relayed, Some(false))
     }
@@ -63,7 +63,7 @@ test "dataframe: 与 Node 对拍(块响应帧)" {
       assert_eq(payload.device_id, "FIXTUREDEVICE1")
       assert_eq(payload.path, "docs/报告.md")
       assert_eq(payload.block_index, 2L)
-      assert_eq(payload.data, @base64.encode(body))
+      assert_eq(payload.data, body)
       // 二进制路径的 cdc 恒为布尔(Node 同形),不是「只在 true 时出现」
       assert_eq(payload.cdc, Some(false))
     }
@@ -156,7 +156,7 @@ test "dataframe: 索引与块响应往返(带中文路径)" {
   let entries = b"[{\"path\":\"\xe4\xb8\xad\xe6\x96\x87.txt\"}]"
   let index_message = @net.Index(
     folder="/往来/资料",
-    payload=@base64.encode(entries),
+    payload=entries,
     full=Some(false),
     relayed=None,
   )
@@ -167,7 +167,7 @@ test "dataframe: 索引与块响应往返(带中文路径)" {
   match @net.decode_inbound_binary(Some(key), frame) {
     Data(Index(folder~, payload~, full~, relayed~)) => {
       assert_eq(folder, "/往来/资料")
-      assert_true(payload == @base64.encode(entries))
+      assert_true(payload == entries)
       // relayed 缺省 → 二进制路径归一成 false(语义等价,线上一律带布尔)
       assert_eq(full, Some(false))
       assert_eq(relayed, Some(false))
@@ -181,7 +181,7 @@ test "dataframe: 索引与块响应往返(带中文路径)" {
       path: "中文.txt",
       block_index: 0L,
       hash: "h",
-      data: @base64.encode(b"hello"),
+      data: b"hello",
       cdc: Some(true),
     },
   )
@@ -193,7 +193,7 @@ test "dataframe: 索引与块响应往返(带中文路径)" {
     Data(BlockResponse(folder~, payload~)) => {
       assert_eq(folder, "/往来/资料")
       assert_eq(payload.path, "中文.txt")
-      assert_true(payload.data == @base64.encode(b"hello"))
+      assert_true(payload.data == b"hello")
       assert_eq(payload.cdc, Some(true))
     }
     _ => panic()
