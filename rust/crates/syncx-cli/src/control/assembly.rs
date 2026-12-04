@@ -101,8 +101,12 @@ pub struct DiscoveredEntry {
 /// 塞进 ops 会让「谁能改它」变得模糊。
 #[derive(Default)]
 pub struct Extras {
-    /// `deviceId → 最近一次 mDNS 广播`。
+    /// `deviceId → 最近一次 mDNS 广播`。所有发现过的结果都在这里,含未授权设备
+    /// (状态页「附近设备」只挑未授权的那部分展示)。
     pub discovered: Mutex<HashMap<String, DiscoveredEntry>>,
+    /// `deviceId → 自动拨号地址`。只放已授权设备的可用地址,由发现回调即时写入、
+    /// 拨号循环每拍从 discovered 对账修正;拨号任务唯一的删除入口是这里。
+    pub mdns_urls: Mutex<HashMap<String, String>>,
     /// 本机是否在网(无可用非回环接口 = 离线)。
     pub network_online: AtomicBool,
     /// 每目录工作区未提交变更数(目录卡徽标)。
@@ -115,6 +119,7 @@ impl Extras {
     fn new() -> Self {
         Self {
             discovered: Mutex::new(HashMap::new()),
+            mdns_urls: Mutex::new(HashMap::new()),
             network_online: AtomicBool::new(true),
             git_change_counts: Mutex::new(BTreeMap::new()),
             git_unpushed_counts: Mutex::new(BTreeMap::new()),
@@ -1454,6 +1459,8 @@ fn spawn_config_watch(runtime: Arc<Runtime>) {
             last = current;
             // 落盘可能还写到一半(rename 前),等一个节拍再读;这里只做「变了就重载」
             reload_actor(&runtime.ops);
+            // 设备授权变更立即反映到自动建连名册(拨号循环下一拍就会补拨/拆任务)
+            reconcile_mdns_urls(&runtime);
             // 目录集合/暂停/身份资格变了,watcher 清单跟进(fsWatch 开关也在这里生效)
             sync_fs_watcher(&runtime.ops, &runtime.watch);
             runtime.ops.notify_hub();
@@ -1493,6 +1500,77 @@ fn is_self_peer(url: &str, self_urls: &[String]) -> bool {
         .iter()
         .filter_map(|candidate| normalize_url(candidate))
         .any(|candidate| candidate == target)
+}
+
+/// 从发现表重建自动建连名册:`discovered` 是唯一事实源,名册只是它的「已授权且可用」
+/// 投影。所以配置热重载(设备被移除/加入)、TTL 过期、地址变化都在下一拍生效,
+/// 不需要在配置路由或发现回调里另写一套失效逻辑。
+///
+/// 不按「此刻是否已连接」摘除名册 —— 名册表达的是「这台设备允许自动拨号」,连接
+/// 断开后正是靠它把任务重新拉起来;重复任务由拨号循环的 URL ledger 挡住。
+fn reconcile_mdns_urls(runtime: &Runtime) {
+    let config = runtime.ops.store.load();
+    let now = crate::invite::now_ms();
+    let self_urls = self_urls(runtime.ops.peer_port);
+    let Ok(mut urls) = runtime.extras.mdns_urls.lock() else {
+        return;
+    };
+    let Ok(mut discovered) = runtime.extras.discovered.lock() else {
+        return;
+    };
+    discovered.retain(|_, entry| now - entry.last_seen <= DISCOVERY_TTL_MS);
+    *urls = desired_mdns_urls(&config, &discovered, &self_urls, now);
+}
+
+/// 名册投影的纯判定(零 IO),单测直接钉住四道闸:TTL、允许列表、地址形状、自拨。
+fn desired_mdns_urls(
+    config: &Config,
+    discovered: &HashMap<String, DiscoveredEntry>,
+    self_urls: &[String],
+    now_ms: i64,
+) -> HashMap<String, String> {
+    let mut desired = HashMap::new();
+    for (device_id, entry) in discovered {
+        if now_ms - entry.last_seen > DISCOVERY_TTL_MS {
+            continue;
+        }
+        if !super::is_peer_allowed(config, device_id) {
+            continue;
+        }
+        let Some(url) =
+            super::mdns_dial::mdns_dial_url(&entry.host, entry.port, entry.address.as_deref())
+        else {
+            continue;
+        };
+        if is_self_peer(&url, self_urls) {
+            continue;
+        }
+        desired.insert(device_id.clone(), url);
+    }
+    desired
+}
+
+/// 一条拨号任务是否还有存在理由:配置地址或自动建连名册里仍看得到它。
+/// 设备被移除 / 地址换了 / 发现记录过期后,任务在这个检查点自己退出并交还 ledger。
+fn url_still_dialable(ops: &RuntimeOps, extras: &Extras, url: &str) -> bool {
+    if ops.store.load().peers.iter().any(|candidate| candidate == url) {
+        return true;
+    }
+    extras
+        .mdns_urls
+        .lock()
+        .map(|map| map.values().any(|candidate| candidate == url))
+        .unwrap_or(false)
+}
+
+/// 把名册里的地址交给统一的拨号入口。配置地址与发现地址共用一张 ledger,
+/// 所以同一个 URL 不会起两条任务(自拨守卫也在 `start_one` 里共用)。
+fn dial_mdns_urls(runtime: &Runtime, start_one: &(impl Fn(String) + ?Sized)) {
+    if let Ok(urls) = runtime.extras.mdns_urls.lock() {
+        for url in urls.values() {
+            start_one(url.clone());
+        }
+    }
 }
 
 /// 拨号循环:维护 `config.peers` 里每条地址的连接,断了按指数退避重连。
@@ -1537,10 +1615,12 @@ async fn dial_loop(
         }
     };
 
-    // 启动时先拨一轮配置里已有的地址
+    // 启动时先拨一轮:配置地址 + 发现表派生的自动建连名册
+    reconcile_mdns_urls(&runtime);
     for url in runtime.ops.store.load().peers.clone() {
         start_one(url);
     }
+    dial_mdns_urls(&runtime, &start_one);
 
     loop {
         tokio::select! {
@@ -1562,10 +1642,13 @@ async fn dial_loop(
                 }
             }
             _ = tokio::time::sleep(DIAL_TICK) => {
-                // 配置里新加的地址(热重载/`addDevice`)在这里补拨
+                // 配置新加的地址(热重载/`addDevice`)与 mDNS 名册都在这里补拨;
+                // 名册先从发现表对账,设备移除 / 地址变化 / 授权变更一拍内生效。
+                reconcile_mdns_urls(&runtime);
                 for url in ops.store.load().peers.clone() {
                     start_one(url);
                 }
+                dial_mdns_urls(&runtime, &start_one);
             }
         }
     }
@@ -1612,8 +1695,14 @@ fn spawn_outbound(runtime: &Arc<Runtime>, url: String, ledger: Arc<Mutex<HashSet
                     tracing::warn!("连接失败({url},第 {attempts} 次):{error}");
                 }
             }
-            // 任务一直活着(地址还在配置里),只是重排;配置删掉该地址后这里仍然存在,
-            // 代价是一个空转的 30 秒循环 —— 与 Node 的 reconnect timer 同量级。
+            // 地址既不在配置里、也不在自动建连名册里:交还 ledger 再退出。否则
+            // 重加设备 / 地址改回来时 ledger 还占着位,永远不会重新起任务。
+            if !url_still_dialable(ops, &runtime.extras, &url) {
+                if let Ok(mut guard) = ledger.lock() {
+                    guard.remove(&url);
+                }
+                break;
+            }
             if let Ok(guard) = ledger.lock() {
                 if !guard.contains(&url) {
                     break;
@@ -1625,15 +1714,54 @@ fn spawn_outbound(runtime: &Arc<Runtime>, url: String, ledger: Arc<Mutex<HashSet
 
 /* ============================ 发现 ============================ */
 
-/// 起 mDNS 发现。回调里只**记录**发现结果,真正的拨号交给拨号循环:
-/// 发现回调在 mdns-sd 的线程上跑,不能在里面 await。
+/// 起 mDNS 发现。回调里只**记下**地址(同步),真正的拨号交给拨号循环:
+/// 发现回调在 mdns-sd 的线程上跑,不能在里面 await。这里也按允许列表即时写一次
+/// 自动建连名册,让「添加设备」后不必等下一拍;名册的最终口径仍由拨号循环的
+/// `reconcile_mdns_urls` 对账。
 fn start_discovery_service(runtime: &Arc<Runtime>, port: u16) -> Option<Discovery> {
     let extras = Arc::clone(&runtime.extras);
     let ops_for_hub = Arc::clone(&runtime.ops);
     let device_id = runtime.ops.device_id.clone();
+    let self_urls = self_urls(runtime.ops.peer_port);
     let seen = Arc::new(AtomicBool::new(false));
-    match start_discovery(&device_id, port, move |peer| {
+    match start_discovery(&runtime.ops.device_id, port, move |peer| {
         let now = crate::invite::now_ms();
+        // 即时决策:未授权 / 已连接 / 已有拨号任务的发现记录不写名册,避免刚删掉
+        // 的设备被组播立刻连回来(握手能过但不同步,界面「在线」比离线更误导)。
+        // dialing 按「同一 URL 是否已在名册」判:地址变化时新 URL 与旧值不同,
+        // 必须放行更新,否则 SkipDialing 会把新地址一起挡掉。
+        let dial = {
+            let config = ops_for_hub.store.load();
+            let proposed = super::mdns_dial::mdns_dial_url(
+                &peer.host,
+                peer.port,
+                peer.address.as_deref(),
+            );
+            let dialing = proposed.as_ref().is_some_and(|url| {
+                extras
+                    .mdns_urls
+                    .lock()
+                    .map(|map| map.get(&peer.device_id) == Some(url))
+                    .unwrap_or(false)
+            });
+            super::mdns_dial::plan_mdns_dial(
+                &peer.device_id,
+                &device_id,
+                super::is_peer_allowed(&config, &peer.device_id),
+                ops_for_hub.is_connected(&peer.device_id),
+                dialing,
+                &peer.host,
+                peer.port,
+                peer.address.as_deref(),
+            )
+        };
+        if let super::mdns_dial::MdnsDialDecision::Dial(url) = dial {
+            if !is_self_peer(&url, &self_urls) {
+                if let Ok(mut map) = extras.mdns_urls.lock() {
+                    map.insert(peer.device_id.clone(), url);
+                }
+            }
+        }
         let mut newly = false;
         if let Ok(mut map) = extras.discovered.lock() {
             let entry = map.entry(peer.device_id.clone()).or_insert_with(|| {
@@ -1913,6 +2041,55 @@ mod tests {
     //! 文件系统监听的装配决策:节拍选择、环境变量钳制、目录资格。
 
     use super::*;
+
+    /// 自动建连名册只投影「已授权 + 未过期 + 地址有效 + 非自拨」的发现记录。
+    /// 这四道闸缺一个就会在删设备后把它连回来,或让过期的旧地址一直空转重拨。
+    #[test]
+    fn mdns_roster_only_keeps_allowed_fresh_nonself_peers() {
+        let now = 1_000_000_i64;
+        let config = Config {
+            shared_folders: vec![SharedFolder {
+                devices: vec!["ALLOWED01".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let entry = |host: &str, port: u16, address: Option<&str>, seen: i64| DiscoveredEntry {
+            host: host.into(),
+            port,
+            address: address.map(str::to_string),
+            last_seen: seen,
+        };
+        let discovered = HashMap::from([
+            (
+                "ALLOWED01".into(),
+                entry("node.local", 22000, Some("10.0.0.9"), now),
+            ),
+            (
+                "STRANGER1".into(),
+                entry("other.local", 22000, Some("10.0.0.8"), now),
+            ),
+            (
+                "STALE0001".into(),
+                entry("stale.local", 22000, Some("10.0.0.7"), now - DISCOVERY_TTL_MS - 1),
+            ),
+            (
+                "SELFDEV001".into(),
+                entry("self.local", 22000, Some("192.168.1.5"), now),
+            ),
+            (
+                "BADADDR01".into(),
+                entry("bad.local", 0, None, now),
+            ),
+        ]);
+        let self_urls = vec!["ws://192.168.1.5:22000".to_string()];
+        let desired = desired_mdns_urls(&config, &discovered, &self_urls, now);
+        assert_eq!(desired.len(), 1);
+        assert_eq!(
+            desired.get("ALLOWED01"),
+            Some(&"ws://10.0.0.9:22000".to_string())
+        );
+    }
 
     #[test]
     fn scan_tick_selects_interval_by_watch_state() {

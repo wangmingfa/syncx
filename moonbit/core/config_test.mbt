@@ -38,6 +38,19 @@ test "非 JSON 整体退回默认配置" {
 }
 
 ///|
+/// mDNS 自动建连与热重载拆线共用这道闸:共享目录 devices 或 knownDevices
+/// 任一命中即允许,空 id 永远不允许。
+test "isPeerAllowed:共享目录 devices 与 knownDevices 同源" {
+  let config = @core.parse_config(
+    "{\"sharedFolders\":[{\"path\":\"/a\",\"devices\":[\"FOLDERDEV\"]}],\"knownDevices\":[{\"id\":\"KNOWNDEV\"}]}",
+  )
+  assert_true(config.is_peer_allowed("FOLDERDEV"))
+  assert_true(config.is_peer_allowed("KNOWNDEV"))
+  assert_false(config.is_peer_allowed("OTHERDEV"))
+  assert_false(config.is_peer_allowed(""))
+}
+
+///|
 test "formatVersion 闸门" {
   // 缺失/0 = 第 1 代,合法
   @core.assert_format_version(0)

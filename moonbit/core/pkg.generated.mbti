@@ -164,6 +164,7 @@ pub fn Config::fs_watch_enabled(Self) -> Bool
 pub fn Config::fs_watch_fallback_scan_secs(Self) -> Int32
 pub fn Config::history_max_events(Self) -> Int32
 pub fn Config::is_paused(Self) -> Bool
+pub fn Config::is_peer_allowed(Self, String) -> Bool
 pub fn Config::new() -> Self
 pub fn Config::remove_known_device(Self, String) -> Bool
 pub fn Config::set_known_device_address(Self, String, String) -> (Bool, String?)

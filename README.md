@@ -381,6 +381,7 @@ syncx 的同步主体有三个**完整实现**(不是子集、不是实验通道
 单实例互斥三端判定口径一致(pid 存活才算占用),差异只在**拦在哪一步**:MoonBit 在打开索引库前抢占式预检,Node/Rust 仍由控制端口 bind 失败报出占用者。
 
 磁盘守卫三端同构:判定与重放都在(`daemon/diskguard.mbt` / `daemon/diskguard.rs` + 扫描心跳复检),拦下时按 `folderErrors` 的 `disk-space` 条目出目录卡横幅,字段与文案跟 Node 逐字一致(`{folder, message, ts, kind}`,message 报「准备接收约 N MB」),`/api/status` 的目录项同时带 `diskBlocked: true`。差异只剩量盘与排除项:Rust 的 Windows 目标走不了 `statvfs`,**读不出容量 → 放行**(与没有这道守卫等价);MoonBit 的按需同步占位未接线,故没有 Node 那条「按需 receive 不占盘」的排除项。
+mDNS 发现后自动建连:三个后端都会先过允许列表(共享目录 devices 或 knownDevices)再拨号,已授权设备无需手填 `peers`;未授权设备只进「附近设备」列表,不会被主动连回来(否则握手能过但不同步,界面「在线」比离线更误导)。Rust 的发现指纹去重有 2 分钟保鲜期(短于 3 分钟发现 TTL),在线设备周期性重报以刷新拨号名册,避免「过几分钟就再也连不上」。
 
 drift 哨兵三端同构:两道检查分开挂 —— **A 宣告 vs 宣告**挂在每轮对端索引末尾(零 IO,有传输在跑就跳过)、**B 宣告 vs 磁盘**挂在扫描心跳末尾(每槽一次定位读 + 一次 sha256),检出按 `kind|path|slot|detail` 指纹去重后落同步历史的 `drift` 动作。Rust 在 `daemon/drift.rs`(纯判定)+ `actor.rs`(两道门控与读盘),与 Node/MoonBit 同一套旋钮(`SYNCX_DRIFT_SAMPLE_N` / `SYNCX_DRIFT_INTERVAL_MS`,0 = 关)。
 

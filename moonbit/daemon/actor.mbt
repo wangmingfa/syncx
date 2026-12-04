@@ -13,7 +13,7 @@
 /// 只读快照:每处理完一条命令,把状态汇总**整体替换**进 `SnapshotCell`
 /// (单线程内的原子引用替换,读侧永远看到完整的一份,不必持锁等待)。
 ///
-/// 本里程碑的刻意裁剪(与 Rust 版的差异,均为 TODO):
+/// 本里程碑与 Rust 版的差异(已移植项与剩余 TODO 分列):
 ///  - 断点续传中间态已移植(partial.mbt):块落 `<target>.syncx-tmp` + sidecar
 ///    位图,重连只请求缺的块;落地仍经 executor 现有「读回整份 → tmp → fsync →
 ///    rename」管线,大文件落地瞬间多一遍整读整写(Rust 是 tmp 直接 rename);
@@ -24,7 +24,7 @@
 ///    (Rust 总计 23 次发送上限);
 ///  - 初始交换的 2s 兜底全量已接线:指纹发出时挂死线,2s 无应答由周期泵
 ///    补发全量(见 INITIAL_INDEX_FALLBACK_MS / poll_initial_fallback);
-///  - 中转(ADR-0014)与磁盘空间守卫未移植;
+///  - 中转(ADR-0014,落地后转发)与磁盘空间守卫(含 folderErrors 横幅、恢复重放)已移植;
 ///  - CDC 块的请求与供应已移植:接收侧按 plan_cdc 规划口径并做本地预填差集
 ///    (对齐 Node requestMissingChunks),供应侧按本机 clens 前缀和供块。
 
@@ -126,6 +126,9 @@ pub(all) enum Cmd {
   /// 配置热重载:装配层重读 config.json 后把新目录参数集投进来,actor 对账
   /// 重建目录态(见 do_reconfigure)。
   Reconfigure(specs~ : Array[FolderSpec])
+  /// 规则热重载:装配层现读 .gitignore/.syncxignore 后按目录投递,actor
+  /// 重算判定并做回溯清理(对齐 Rust Cmd::ReloadIgnore)。
+  ReloadIgnore(folder~ : String, lines~ : Array[String])
   /// 收到一条对端 wire 消息(已按 folder 路由到该目录的会话)。
   PeerMessage(
     folder~ : String,
@@ -273,9 +276,8 @@ pub(all) struct FolderSpec {
   versions_per_path : Int32?
   rules : @core.IgnoreRuleset
   /// 规则原文(与 rules 同源,装配层一次折算两处喂入)。规则变更回溯清理按它
-  /// 去重:内容没变就短路,不重复跑 purge。MoonBit 目前规则源恒为空(cliapp 的
-  /// .gitignore/.syncxignore 载入 TODO 落地后,rules 与 rules_lines 必须一起换,
-  /// 绝不允许判定函数与清理指纹漂移出两套行来源)。
+  /// 去重:内容没变就短路,不重复跑 purge。cliapp 从磁盘读一次行,再由 actor
+  /// 统一折算出 rules —— 绝不允许判定函数与清理指纹漂移出两套行来源。
   rules_lines : Array[String]
   receive_only : Bool
   conflict_policy : ConflictPolicy
@@ -800,6 +802,7 @@ async fn SessionActor::dispatch(self : SessionActor, cmd : Cmd) -> Bool {
     ScanFolder(id) => self.do_scan(id)
     GitBaseline(folder~, hash~) => self.do_git_baseline(folder, hash)
     Reconfigure(specs~) => self.do_reconfigure(specs)
+    ReloadIgnore(folder~, lines~) => self.do_reload_ignore(folder, lines)
     ApplyPlan(id) => self.do_apply_plan(id)
     PeerOpen(folder~, remote_device_id~, sink~) =>
       self.do_peer_open(folder, remote_device_id, sink)
@@ -1119,6 +1122,32 @@ fn SessionActor::do_entry_lookup(
 }
 
 ///|
+/// 规则热重载:装配层每轮现读磁盘行后投递这里。判定与清理指纹同源,内容
+/// 没变就短路(对齐 Rust Folder::refresh_rules 的去重口径)。
+fn apply_ignore_lines(folder : Folder, lines : Array[String]) -> Unit {
+  if folder.rules_lines != Some(lines) {
+    folder.rules_lines = Some(lines)
+    folder.rules = @core.IgnoreRuleset::from_lines(lines)
+    folder.purge_now_ignored()
+  }
+}
+
+///|
+/// 单目录规则热重载(不重建目录态):找不到目录就整条跳过 —— 配置热重载
+/// 与每轮重读并发时,目录刚被移除是常态,不能让这种竞态炸掉 actor。
+fn SessionActor::do_reload_ignore(
+  self : SessionActor,
+  folder : String,
+  lines : Array[String],
+) -> Unit {
+  for f in self.folders {
+    if f.id == folder {
+      apply_ignore_lines(f, lines)
+    }
+  }
+}
+
+///|
 /// 配置热重载:按新目录参数集对账重建目录态。语义边界(对齐 Node 热重载
 /// 能力范围,刻意收窄项见各行注释):
 ///   - 新增目录:开索引库(失败记日志跳过,actor 存活 —— 与启动期的 fatal
@@ -1154,15 +1183,9 @@ async fn SessionActor::do_reconfigure(
           folder.git_watcher.mode = spec.git_sync
           folder.schedule = spec.schedule
           // 规则变更回溯清理:规则原文变了才刷新判定并 purge(活条目摘除、
-          // 墓碑保留;与 Rust Folder::refresh_rules 同口径)。MoonBit 目前
-          // 规则源恒为空(见 FolderSpec.rules_lines 注释),此去重常态短路;
-          // cliapp 的规则载入 TODO 落地后,热重载是这里唯一的规则变更入口
-          // (Node/Rust 还有「规则每轮重读」,MoonBit 规则接上时同样要补)。
-          if folder.rules_lines != Some(spec.rules_lines) {
-            folder.rules_lines = Some(spec.rules_lines)
-            folder.rules = spec.rules
-            folder.purge_now_ignored()
-          }
+          // 墓碑保留;与 Rust Folder::refresh_rules 同口径)。规则源恒为磁盘
+          // 现读的行,这里由 apply_ignore_lines 统一折算,保证判定与指纹同源。
+          apply_ignore_lines(folder, spec.rules_lines)
           rebuilt.push(folder)
         } else {
           // 换根:删 + 建

@@ -279,3 +279,14 @@ saveConfig` 整体回写。于是未知键会在**第一次 `mutateConfig` 时�
 8. `.github/workflows/rust-release.yml`:矩阵构建
    (linux-musl x86_64/aarch64、darwin x86_64/aarch64、windows-msvc x86_64/aarch64)+
    `checksums.txt` + Release 上传。
+
+## 2026-12-04 补记:mDNS 发现后自动建连
+
+三端口径已齐:Node(`src/cli.ts:1419`)、MoonBit(`cliapp/discovery_dial.mbt`)与 Rust 都在发现回调里先过允许列表(`is_peer_allowed`:任一共享目录 `devices` 或 `knownDevices` 命中),未授权设备只进「附近设备」表,绝不拨号。Rust 的接线形状:
+
+- 纯决策 `control/mdns_dial.rs`:自身 / 未授权 / 已连接 / 拨号中 / 坏地址逐级跳过,地址优先源 IP、SRV target 兜底;零网络单测钉住守卫顺序。
+- 发现回调只同步写 `extras.discovered` 与自动建连名册 `extras.mdns_urls`,不在 mdns-sd 线程上 await;名册每拍从发现表对账投影(TTL + 允许列表 + 地址形状 + 自拨),配置热重载即时生效。
+- 发现地址与 `config.peers` 共用拨号循环的 URL ledger 与退避;地址不在两处之一时任务在重拨点退出并交还 ledger,重加设备才能重新起任务。
+- 自拨守卫复用配置拨号的 `is_self_peer`(host 与 port 同判,同机不同端口不误伤);底层按 deviceId 已挡自身。
+
+⚠️ `syncx-net/src/discovery.rs` 的去重指纹改为 **2 分钟保鲜**:原来同一 `host:port` 永不再回调,上层发现记录 3 分钟 TTL 到期后名册被摘除,设备就永久失联。保鲜期必须短于上层 TTL,这样持续在线的设备周期性重报(也覆盖「移除后重新添加」的回填),与 Node 每次广播都回调同效。

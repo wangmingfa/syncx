@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use std::time::Instant;
 
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 
@@ -20,6 +21,12 @@ const SERVICE_TYPE: &str = "_syncx._tcp.local.";
 
 /// 重播间隔。Node 侧是 30000ms。
 const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// 同一设备同一地址的发现去重保鲜期。必须短于上层 `DISCOVERY_TTL_MS`(3 分钟),
+/// 否则设备持续在线但永不重报:上层按 TTL 摘除发现记录与自动建连名册后,就再也
+/// 收不到回调(指纹永不过期),表现为「过几分钟就再也连不上」。周期重报也让移除
+/// 后重新添加的设备在下一个窗口内自动回填名册,与 Node 每次广播都回调同效。
+const SEEN_FRESH: Duration = Duration::from_secs(120);
 
 /// 发现到的对端。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,7 +122,7 @@ pub fn start_discovery(
     let task = tokio::spawn(async move {
         use mdns_sd::Receiver;
 
-        let mut seen: HashMap<String, String> = HashMap::new();
+        let mut seen: HashMap<String, (String, Instant)> = HashMap::new();
         let callback = Arc::new(on_peer_found);
 
         let recv: Receiver<ServiceEvent> = browser;
@@ -155,12 +162,16 @@ pub fn start_discovery(
                 address,
             };
 
-            // 同一设备反复广播不重复上报;但地址/端口变了要重新上报
+            // 保鲜期内同一地址不重复上报;地址/端口变了立刻重报,过期后也重报一次
+            // (上层发现记录有 TTL,永不重报会让在线设备被误判离线)。
             let fingerprint = format!("{}:{}", peer.host, peer.port);
-            if seen.get(&found_id) == Some(&fingerprint) {
+            let fresh = seen
+                .get(&found_id)
+                .is_some_and(|(old, at)| old == &fingerprint && at.elapsed() < SEEN_FRESH);
+            if fresh {
                 continue;
             }
-            seen.insert(found_id, fingerprint);
+            seen.insert(found_id, (fingerprint, Instant::now()));
             callback(peer);
         }
 

@@ -118,7 +118,7 @@ MoonBit 三个 Release 资产永远同版本号,tag(`v*`)一次触发三条 work
 | net | wire 协议、设备身份 + 握手(mooncry 加密,官方向量对拍)、帧信封(AES-256-GCM 文本/二进制,与 Node 逐字节对拍)、数据面二进制翻译(索引/块响应,对端宣告 `binary1` 才用)、mDNS 发现、peer WS 传输层(两阶段握手、64MB 闸门) |
 | daemon | 索引存储、扫描/执行引擎、索引指纹、git 集成、actor 会话循环、断点续传(PartialStore)、块重试/发送窗口/限速 |
 | api | /health、/api/status、auth 会话票据(scrypt + HMAC)、folders/pause/devices/shutdown、同步记录(/api/history、/api/folders/history)、同步周报(/api/report/weekly)、dist/web 静态服务、/api/events WS 状态推送(差异驱动 + 30s ping) |
-| cli | 主入口组装(参数面/ConfigStore/启动编排/update-swap 分发,冒烟通过)、GitHub Releases 自更新(资产名 syncx-mbt-v*,看门狗换入/回滚) |
+| cli | 主入口组装(参数面/ConfigStore/启动编排/update-swap 分发,冒烟通过)、GitHub Releases 自更新(资产名 syncx-mbt-v*,看门狗换入/回滚)、2026-12-04 补 `.gitignore`/`.syncxignore` 现读(扫描与 fs watch 同源、每轮重读走 `Cmd::ReloadIgnore`)与 mDNS 发现后按允许列表自动建连(复用配置拨号循环) |
 | 发布 | moonbit-release.yml(6 原生 runner,资产名带 mbt 标识)+ 前端 runtime 枚举 + pack:local --backend |
 
 **尚未落地(2026-11-26 逐条复核)**:

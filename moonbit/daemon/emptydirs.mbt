@@ -556,9 +556,9 @@ fn cmp_lexical(a : String, b : String) -> Int32 {
 /// useGitignore 配置)+ `.syncxignore`,后读的覆盖先读的。
 ///
 /// 与 Node 的既有差距(全仓状态,非本模块引入):Node 还会递归并入子目录
-/// `.gitignore`(readNestedGitignoreLines 改写成根相对模式);MoonBit 侧目前
-/// 没有任何装配点读嵌套 gitignore(cli 装载规则处同样留空,见 cli/entry.mbt),
-/// 这里同样只读根文件。硬忽略名单另有独立闸门(is_hard_ignored),负向规则解不开。
+/// `.gitignore`(readNestedGitignoreLines 改写成根相对模式);MoonBit 的 cli
+/// 现已把本函数接进扫描/watch 装配(2026-12-04),但同样只读根文件。硬忽略
+/// 名单另有独立闸门(is_hard_ignored),负向规则解不开。
 pub async fn read_folder_ignore_lines(
   folder_path : String,
   use_gitignore : Bool,

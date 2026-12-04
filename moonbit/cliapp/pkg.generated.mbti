@@ -138,6 +138,8 @@ pub fn pid_file_path(String) -> String
 
 pub async fn pid_holder(String) -> String?
 
+pub fn plan_mdns_dial(@net.DiscoveredPeer, String, Bool, Bool, Bool) -> MdnsDialDecision
+
 pub fn probe_port(String, Int32) -> Int32
 
 pub async fn read_pid_record(String) -> PidRecord?
@@ -251,6 +253,15 @@ pub fn GitMirror::processed_size(Self) -> Int32
 pub async fn GitMirror::retry_folder(Self, String) -> @json.Json
 pub fn GitMirror::slot_attempts(Self, String) -> Int32
 pub fn GitMirror::slot_notify_files(Self, String) -> (Array[String], Array[String])
+
+pub enum MdnsDialDecision {
+  Dial(String)
+  SkipSelf
+  SkipNotAllowed
+  SkipConnected
+  SkipDialing
+  SkipBadAddress
+}
 
 pub struct PeerSenders {
   // private fields

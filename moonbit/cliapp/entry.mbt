@@ -21,6 +21,10 @@
 /// 镜像滞后不可感知(任务书给的窗口是 1–2s),而聚合开销随会话空闲趋近于零。
 const STATUS_MIRROR_TICK_MS : Int32 = 1000
 
+/// 忽略规则现读节拍:磁盘 .gitignore/.syncxignore 改动后最多 2s 生效
+/// (对齐 Node/Rust「下一轮扫描前重读」,watch 谓词也从同一份缓存换入)。
+const IGNORE_RELOAD_TICK_MS : Int = 2000
+
 ///|
 /// 收尾宽限期(ms):收到退出请求后给 actor 一点时间结算最后一轮命令
 /// (索引落盘 + 同步历史攒批写出去),再撤 pid 文件、退出进程。
@@ -160,7 +164,10 @@ pub async fn run_start(args : StartArgs) -> Unit {
   }
 
   // 6. 装配:actor → PeerServer → API → mDNS → 常驻
-  let specs = build_folder_specs(config_dir, config)
+  // 忽略规则先在盘上现读一次,之后由常驻重读循环与 watch 谓词共用同一份行
+  // (rules 与 rules_lines 同源;判定/清理指纹不允许两套来源)。
+  let ignore_lines : Ref[Map[String, Array[String]]] = Ref(load_ignore_lines_map(config))
+  let specs = build_folder_specs(config_dir, config, ignore_lines.val)
   // 节假日日历仓库:actor 判定 / API 面板 / 刷新循环三方共享同一实例
   // (缓存落配置目录,与 Node 的 holidays-<year>.json 同名同格式)
   let holiday_store : @daemon.HolidayStore = @daemon.HolidayStore::new(
@@ -387,11 +394,13 @@ pub async fn run_start(args : StartArgs) -> Unit {
     group.spawn_bg(allow_failure=true, no_wait=true) <| () => {
       peer_server.listen()
     }
-    // 出站拨号 + 断线重连:监督循环每拍现读配置单元格的 peers 清单做 diff ——
-    // 新增 URL 补起常驻拨号循环(设备登记路由的「立即建连」由这个节拍承担,
-    // 配置热重载即插即拔),被移除的 URL 由循环自身在重拨点退出后从名册摘除
-    // (地址学习与 mDNS 建连是后续包)
+    // 出站拨号 + 断线重连:监督循环每拍现读配置单元格的 peers 清单与 mDNS
+    // 发现名册做 diff —— 新增 URL 补起常驻拨号循环,被移除的 URL 由循环自身
+    // 在重拨点退出后从名册摘除(地址学习仍是后续包)。
     let dialed : Map[String, Bool] = Map([])
+    /// deviceId → 发现到的对端 URL。与配置地址共用 dialed 去重;设备被移除
+    /// 或不再允许时由热重载对账摘除,拨号循环在下一个重拨点自行退出。
+    let mdns_urls : Map[String, String] = Map([])
     group.spawn_bg(allow_failure=true, no_wait=true) <| () => {
       for ;; {
         for peer_url in config_cell.val.peers {
@@ -420,7 +429,65 @@ pub async fn run_start(args : StartArgs) -> Unit {
             }
           }
         }
+        // mDNS 发现的地址走同一条拨号循环,复用退避/会话登记/直发接线;
+        // 名册去重保证发现层每 2s 重报不会重复起任务。
+        for device_id, found_url in mdns_urls {
+          if !dialed.contains(found_url) {
+            dialed.set(found_url, true)
+            let url = found_url
+            let device = device_id
+            group.spawn_bg(allow_failure=true, no_wait=true) <| () => {
+              outbound_peer_loop(
+                registry,
+                identity,
+                config_cell,
+                handle,
+                group,
+                session_sinks,
+                senders,
+                closers,
+                mirror,
+                Some(direct),
+                direct_channels,
+                direct_boxes,
+                url,
+                peer_port,
+                url2 =>
+                  config_cell.val.peers.contains(url2) ||
+                  (mdns_urls.get(device) == Some(url2) &&
+                    config_cell.val.is_peer_allowed(device)),
+                () => {
+                  dialed.remove(url)
+                  mdns_urls.remove(device)
+                },
+              )
+            }
+          }
+        }
         @async.sleep(DIAL_SUPERVISOR_TICK_MS)
+      }
+    }
+    // 忽略规则现读循环:规则原文的唯一下游分发点 —— actor 收到 ReloadIgnore
+    // 重算判定并回溯清理,watch 对账也从同一份缓存换入谓词。规则改动下一轮
+    // 生效(与 Node/Rust 同口径),不需要重启或改配置。
+    group.spawn_bg(allow_failure=true, no_wait=true) <| () => {
+      for ;; {
+        let fresh = load_ignore_lines_map(config_cell.val)
+        ignore_lines.val = fresh
+        for folder in config_cell.val.shared_folders {
+          match fresh.get(folder.folder_id()) {
+            Some(lines) => {
+              let _ = handle.send(
+                @daemon.Cmd::ReloadIgnore(
+                  folder=folder.folder_id(),
+                  lines=lines,
+                ),
+              )
+            }
+            None => ()
+          }
+        }
+        @async.sleep(IGNORE_RELOAD_TICK_MS)
       }
     }
     // mDNS 广播:组播环境不可用(沙箱/无网)只警告,不阻塞启动
@@ -439,11 +506,23 @@ pub async fn run_start(args : StartArgs) -> Unit {
         group.spawn_bg(allow_failure=true, no_wait=true) <| () => {
           for ;; {
             @async.sleep(2000)
-            // TODO(cli):发现对端后建立出站连接(当前只记日志)
             discovery.browse(peer => {
-              println(
-                "[mdns] 发现对端 \{peer.device_id}(\{peer.address}:\{peer.port})",
-              )
+              match plan_mdns_dial(
+                peer,
+                identity.device_id,
+                config_cell.val.is_peer_allowed(peer.device_id),
+                registry.lookup(peer.device_id) is Some(_),
+                mdns_urls.contains(peer.device_id),
+              ) {
+                Dial(url) => {
+                  mdns_urls.set(peer.device_id, url)
+                  @log.info("[mdns] 发现可连接对端 {DeviceId} ({Url})", [
+                    Json::string(peer.device_id),
+                    Json::string(url),
+                  ])
+                }
+                _ => () // 自身 / 未授权 / 已连接 / 拨号中:静默跳过,避免刷屏
+              }
               ()
             })
           }
@@ -455,13 +534,9 @@ pub async fn run_start(args : StartArgs) -> Unit {
     // 配置热重载后目录增删/暂停切换即插即拔;watcher 正常时按
     // fsWatchFallbackScanSecs(缺省 600s)兜底全扫,创建失败退回原扫描间隔
     // (30s)并 warn 一次;fsWatchEnabled=false 时为纯定时全扫。
-    // 事件过滤谓词与扫描同源(对齐 Node 7419b03):忽略范围的事件在触发
-    // 重扫之前丢弃。规则集与 build_folder_specs 里喂给 actor 的完全一致
-    // (当前同为空规则集 + 硬忽略闸门;那个 TODO 落地时此处必须一并换,
-    // 两处共用同一套行来源,绝不允许监听层判据漂移出扫描管线)。
-    let watch_event_filter = @daemon.event_ignore_filter(
-      @core.IgnoreRuleset::from_lines([]),
-    )
+    // 事件过滤谓词与扫描同源(对齐 Node 7419b03):忽略范围的事件在触发重扫
+    // 之前丢弃。谓词按目录现读 ignore_lines 缓存(与 build_folder_specs /
+    // ReloadIgnore 同一套行),watch 对账每拍换入最新谓词,规则改动即刻生效。
     let _watch_stats = @daemon.start_fs_watch(
       group,
       handle,
@@ -472,7 +547,13 @@ pub async fn run_start(args : StartArgs) -> Unit {
             id: folder.folder_id(),
             root: folder.path,
             paused: folder.is_paused() || config_cell.val.is_paused(),
-            filter: Some(watch_event_filter),
+            filter: Some(
+              @daemon.event_ignore_filter(
+                @core.IgnoreRuleset::from_lines(
+                  ignore_lines.val.get(folder.folder_id()).unwrap_or([]),
+                ),
+              ),
+            ),
           })
         }
         folders
@@ -529,7 +610,7 @@ pub async fn run_start(args : StartArgs) -> Unit {
         // pid 文件也留在盘上,下一次 `syncx stop` 只能靠 stale 分支兜底。
         group.spawn_bg(allow_failure=true, no_wait=true) <| () => {
           @log.info("收到 shutdown 请求,正在关闭…", [])
-          graceful_shutdown(config_dir, handle)
+          graceful_shutdown(config_dir, handle, discovery)
           c_exit(0)
         }
       }),
@@ -606,7 +687,9 @@ pub async fn run_start(args : StartArgs) -> Unit {
       let fresh = load_config_file(config_file)
       config_cell.val = fresh
       let _ = handle.send(
-        @daemon.Cmd::Reconfigure(specs=build_folder_specs(config_dir, fresh)),
+        @daemon.Cmd::Reconfigure(
+          specs=build_folder_specs(config_dir, fresh, ignore_lines.val),
+        ),
       )
       // 全局时段规则 / 临时放行不在目录参数集里,单独投递(重启后按同一
       // 到期时刻收住;放行取消即刻收口)
@@ -628,19 +711,14 @@ pub async fn run_start(args : StartArgs) -> Unit {
           senders.send_to(device, msg)
         })
       }
-      let shared : Map[String, Bool] = Map([])
-      for folder in fresh.shared_folders {
-        for d in folder.devices {
-          shared.set(d, true)
-        }
-      }
       let stale : Array[String] = []
       for device in registry.devices() {
-        if !shared.contains(device) {
+        if !fresh.is_peer_allowed(device) {
           stale.push(device)
         }
       }
       for device in stale {
+        mdns_urls.remove(device)
         senders.unregister(device)
         registry.unregister(device)
         match server_ref {
@@ -672,7 +750,7 @@ pub async fn run_start(args : StartArgs) -> Unit {
             Json::string("\{control_host}:\{control_port}"),
           ])
       }
-      graceful_shutdown(config_dir, handle)
+      graceful_shutdown(config_dir, handle, discovery)
     })
     // 显式退出(Node 同款 process.exit):取消态里任务组的收尾本身也是异步操作,
     // 放它自然展开只会在下一个挂起点再被取消一次。资源已由上面那条收尾处理掉。
@@ -691,13 +769,18 @@ pub async fn run_start(args : StartArgs) -> Unit {
 ///   3. 撤掉 pid 文件。残留的 pid 文件会让下一次 `syncx stop` 打到 stale 分支,
 ///      更要紧的是让「同一数据目录只允许一个后端」的判定多绕一圈。
 ///
-/// 不做「关 peer 连接」的显式动作:进程退出即断开,对端按 offline 处理并
-/// 自动重连(与 Node 的 process.exit 同效);这也是 MoonBit 侧唯一没接
-/// `close()` 的地方,记在 ADR-0026 里。
+/// 先停 mDNS(广播 goodbye + 关 socket),避免收尾期间又发现新对端起拨号
+/// 任务;peer 连接不显式关闭 —— 进程退出即断开,对端按 offline 重连(与
+/// Node 的 process.exit 同效)。
 async fn graceful_shutdown(
   config_dir : String,
   handle : @daemon.ActorHandle,
+  discovery : @net.Discovery?,
 ) -> Unit {
+  match discovery {
+    Some(service) => service.stop()
+    None => ()
+  }
   let _ = handle.send(@daemon.Cmd::Shutdown)
   @async.sleep(SHUTDOWN_GRACE_MS)
   remove_pid_file(config_dir)
@@ -857,19 +940,37 @@ fn short_hash(key : String) -> String {
 }
 
 ///|
+/// 按目录现读忽略规则原文(内置默认 → 根 .gitignore → .syncxignore)。
+/// 这是 rules / rules_lines 与 fs watch 谓词的唯一行来源;常驻循环每轮重读,
+/// actor 的 ReloadIgnore 与 watch 对账都从同一份缓存换入。
+async fn load_ignore_lines_map(
+  config : @core.Config,
+) -> Map[String, Array[String]] {
+  let out : Map[String, Array[String]] = Map([])
+  for folder in config.shared_folders {
+    out.set(
+      folder.folder_id(),
+      @daemon.read_folder_ignore_lines(folder.path, folder.use_gitignore_enabled()),
+    )
+  }
+  out
+}
+
+///|
 /// 由配置折算 actor 的目录构造参数。索引/回收站/版本目录的命名与
 /// Node/Rust 完全一致(`index-<hash>.db` / `trash/<hash>` / `versions/<hash>`)。
 fn build_folder_specs(
   config_dir : String,
   config : @core.Config,
+  ignore_lines : Map[String, Array[String]],
 ) -> Array[@daemon.FolderSpec] {
   let versions_per_path = Some(config.versions_per_path())
   let specs : Array[@daemon.FolderSpec] = []
   for folder in config.shared_folders {
     let hash = short_hash(folder.index_key())
-    // TODO(cli):.gitignore / .syncxignore 规则载入(当前空规则集,
-    // 硬忽略仍生效);folderIdentity 收养待接。rules 与 rules_lines 必须
-    // 同源(后者供回溯清理按内容去重),接入时两处一起换。
+    // .gitignore / .syncxignore 行由 load_ignore_lines_map 现读盘,这里只
+    // 折算一次:rules 与 rules_lines 同源(后者供回溯清理按内容去重)。
+    // folderIdentity 收养仍待接,与忽略规则无关。
     specs.push({
       id: folder.folder_id(),
       root: folder.path,
@@ -877,8 +978,10 @@ fn build_folder_specs(
       trash_dir: "\{config_dir}/trash/\{hash}",
       versions_dir: Some("\{config_dir}/versions/\{hash}"),
       versions_per_path,
-      rules: @core.IgnoreRuleset::from_lines([]),
-      rules_lines: [],
+      rules: @core.IgnoreRuleset::from_lines(
+        ignore_lines.get(folder.folder_id()).unwrap_or([]),
+      ),
+      rules_lines: ignore_lines.get(folder.folder_id()).unwrap_or([]),
       receive_only: folder.is_receive_only(),
       conflict_policy: conflict_policy_of(folder.conflict_policy),
       // 暂停闸:目录级或全局暂停(config.paused,Node 同语义)任一命中;

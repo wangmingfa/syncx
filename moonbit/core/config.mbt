@@ -97,6 +97,30 @@ pub fn SharedFolder::use_gitignore_enabled(self : SharedFolder) -> Bool {
 }
 
 ///|
+/// 是否允许与这台设备主动建连/交换数据。口径对齐 Node `isPeerAllowed` 与
+/// Rust `is_peer_allowed`:任一共享目录的 devices 命中,或在 knownDevices
+/// 里登记过,都算允许。mDNS 建连前必须过这道闸 —— 否则移除设备后它会被
+/// 组播重新连回来(在线但不同步,比离线更难查)。
+pub fn Config::is_peer_allowed(self : Config, device_id : String) -> Bool {
+  if device_id == "" {
+    return false
+  }
+  for folder in self.shared_folders {
+    for id in folder.devices {
+      if id == device_id {
+        return true
+      }
+    }
+  }
+  for device in self.known_devices {
+    if device.id == device_id {
+      return true
+    }
+  }
+  false
+}
+
+///|
 /// 一台已知设备。`extra` 同上,原样往返。
 pub(all) struct DeviceConfig {
   id : String

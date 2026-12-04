@@ -312,6 +312,7 @@ pub(all) enum Cmd {
   PeerOpen(folder~ : String, remote_device_id~ : String, sink~ : @aqueue.Queue[Outbound])
   GitBaseline(folder~ : String, hash~ : String)
   Reconfigure(specs~ : Array[FolderSpec])
+  ReloadIgnore(folder~ : String, lines~ : Array[String])
   PeerMessage(folder~ : String, remote_device_id~ : String, message~ : @net.WireMessage)
   PeerClose(folder~ : String, remote_device_id~ : String)
   Snapshot(reply~ : @aqueue.Queue[StatusSnapshot])

@@ -1277,6 +1277,34 @@ async test "回溯清理:规则变更摘除活条目但保留墓碑" {
 }
 
 ///|
+/// 现读行的热重载走 ReloadIgnore,不重建目录态:与 Reconfigure 换规则同口径 ——
+/// 新规则命中的活条目摘除,墓碑保留。
+async test "规则热重载:ReloadIgnore 现读行摘除活条目但保留墓碑" {
+  @async.with_task_group() <| group => {
+    let root = actor_fresh_root("reload-ignore")
+    let spec = actor_make_spec(root)
+    let store = @daemon.IndexStore::open(spec.index_path)
+    retro_seed(store, "keep.txt")
+    retro_seed(store, "target/a.o")
+    retro_seed(store, "target/b.o", deleted=true)
+    store.close()
+    let handle = @daemon.start_session_actor(group, "reload-dev", [spec])
+    let _ = handle.send(
+      @daemon.Cmd::ReloadIgnore(folder="f1", lines=["target/"]),
+    )
+    let present = retro_present(
+      handle.entry_lookup("f1", ["keep.txt", "target/a.o", "target/b.o"]),
+    )
+    assert_true(present.contains("keep.txt"), msg="普通活条目保留")
+    assert_true(present.contains("target/b.o"), msg="墓碑保留")
+    assert_false(present.contains("target/a.o"), msg="新规则命中的活条目已摘除")
+    assert_eq(retro_db_count(spec.index_path, "target/a.o"), 0L)
+    assert_eq(retro_db_count(spec.index_path, "target/b.o"), 1L)
+    let _ = handle.send(@daemon.Cmd::Shutdown)
+  }
+}
+
+///|
 async test "actor: 同步历史(基线首扫不算新增;本地与远端落地各记一条)" {
   let root = actor_fresh_root("history")
   let _ = actor_write_file(root, "a.txt", "hello")

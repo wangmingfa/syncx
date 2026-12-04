@@ -45,6 +45,7 @@ pub mod compare;
 pub mod direct;
 pub mod git;
 pub mod git_sync;
+pub mod mdns_dial;
 pub mod offers;
 pub mod selfheal;
 pub mod zipstore;
