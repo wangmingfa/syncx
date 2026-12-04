@@ -50,7 +50,10 @@
 - [x] **移植到 MoonBit 后端**(2026-11-27 全部完成,三后端功能对齐):
   - [x] **帧加密信封**:Node/Rust 对每一帧无条件 AES-256-GCM,MoonBit 原本是明文,连 hello 都握不上。`net/envelope.mbt` 的文本信封已接进 `send_message` / `handle_text` / `recv_message` / `run` 两侧,解密失败按 Node 口径丢帧不断链;跨语言契约由固定 key/iv 的 fixture 逐字节对拍。
   - [x] **二进制信封接数据面**:新增 `net/dataframe.mbt` 做翻译 —— 对端宣告 `binary1` 时索引/块响应改发二进制帧(裸 body,线体积从 ≈1.78 倍降到 ≈1.0 倍),接收侧翻译回等价 `WireMessage`,actor 层无感知。`peer_caps()` 已把 `binary1` 加回。索引 payload 目前仍在 actor 层 base64 一次,要彻底省掉需让 `WireBlockResponse` 直吃 `Bytes`(后续)。
-  - [x] **直发**:`moonbit/direct/` 状态机(分片账本/累积 ack/断点续传/离线排队/收件箱)+ `moonbit/api/direct.mbt` 的 8 条 `/api/direct` 路由 + cliapp 装配(现取通道表 + 入站串行泵,`direct1` 随之宣告)。线上格式 fixture 三方对拍:六类控制消息解码 → 重编码逐字节还原。刻意缺口:仅 zip 打包回 503(另存 saveTo 已实现,见 `cc379bc`),`status.direct.zip=false`,前端按能力声明门控。**真机双后端互通联调已完成**(2026-12-03):`bench/cross-backend-smoke-bench.mjs`
+  - [x] **直发**:`moonbit/direct/` 状态机(分片账本/累积 ack/断点续传/离线排队/收件箱)+ `moonbit/api/direct.mbt` 的 8 条 `/api/direct` 路由 + cliapp 装配(现取通道表 + 入站串行泵,`direct1` 随之宣告)。线上格式 fixture 三方对拍:六类控制消息解码 → 重编码逐字节还原。直发已无刻意缺口:zip 打包 2026-12-04 落地(`direct/zipstore.mbt` store 模式 + 数据描述符,
+      暂存协议与 Node/Rust 同形,`moonbit/api/direct.mbt` 的 `?zip=<batch>` 上传分支与 POST 打包入口;
+      单测含 EOCD 结构断言与指纹复现,产物经系统 `unzip -t` 校验;另存 saveTo 已实现,见 `cc379bc`),
+      `status.direct.zip=true`,前端按能力声明放开勾选。**真机双后端互通联调已完成**(2026-12-03):`bench/cross-backend-smoke-bench.mjs`
 用三个真 daemon 组合(node-moonbit / rust-moonbit / node-rust)环回实跑,
 每组均验两向 `binary1`/`direct1` 能力、双向文件逐字节同步与直发文本到达收件箱。
 

@@ -361,10 +361,10 @@ function onDrop(e: DragEvent, deviceId: string, canSend: boolean): void {
   }
 
   /* 标题行在手机上再挤一档,把「离线四连按钮」(发送/编辑/重连/移除)排回一行:
-     375 下卡内容宽 291,只有 28(头像)+ 16(两个 8px 间距)+ 84(ID 保底)撑住,
-     留给操作组 163;四颗 12px 两字按钮原本 0 8 内衬 + 6px 间距要 178,超出 15px
-     于是整组换行。内衬收到 5、间距收到 3 → 34×4 + 9 = 145,360 宽(卡内 276)也放得下
-     (标题还剩 87 ≥ 84 保底);再窄就仍是整组换行,ID 不会再被拆成竖排。
+     卡片内衬已全局收到 12/10(见 style.css ≤600 的 .item-card),375 下卡内容宽
+     375-28(容器)-20(栏)-20(卡内衬)-2(描边)=305,头像 28 + 间距 16 + ID 保底 84
+     之后留给操作组 177;四颗 12px 两字按钮收到 0 4 内衬 + 2px 间距只要 32×4+6=134,
+     360(290)也放得下。窗口再窄(<约 332)就仍是整组换行,ID 不会再被拆成竖排。
      头像跟目录卡手机端同款 28,顺带省 2px。 */
   .item-top {
     column-gap: 8px;
@@ -376,11 +376,11 @@ function onDrop(e: DragEvent, deviceId: string, canSend: boolean): void {
   }
 
   .item-top .item-actions {
-    gap: 3px;
+    gap: 2px;
   }
 
   .item-top .btn-inline.n-button {
-    --n-padding: 0 5px !important;
+    --n-padding: 0 4px !important;
   }
 }
 .inbox-badge {

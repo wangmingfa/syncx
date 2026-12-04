@@ -1,6 +1,6 @@
 # 0028 设备间直发（文本 / 文件到收件箱）
 
-状态：已实现（P0 + P1 群发 / 拖拽多文件 / 另存到指定目录 / 断点续传 + P2 离线排队 / 粘贴图片 / 多文件成组 / 可选打包成 zip + P3 跨重启续传，Node 后端；Rust 已移植，2026-11-27 功能对齐；MoonBit 已移植，2026-11-27 —— 除 zip 打包与「另存到指定目录」，对应入口按能力声明回 503，前端按 `status.direct.zip === false` 根本不会触发）
+状态：已实现（P0 + P1 群发 / 拖拽多文件 / 另存到指定目录 / 断点续传 + P2 离线排队 / 粘贴图片 / 多文件成组 / 可选打包成 zip + P3 跨重启续传，Node 后端；Rust 已移植，2026-11-27 功能对齐；MoonBit 已移植，2026-11-27 —— 除「另存到指定目录」，对应入口按能力声明回 503）
 
 ## 背景
 
@@ -73,5 +73,10 @@
   - `moonbit/direct/`（types/service/persist/ops/api）：分片账本（窗口 4 / 乱序缓存 32 片 / 累积 ack）、`resume.json` + `queue.json` + `index.json` 三件套（键序与 Node 逐字对齐）、断点续传（offset 只认 resuming 态、整片对齐、fresh 按 `max(pausedAt, mtime)`）、离线排队（24h / ≤20 条 / ≤512MB / 上线补发 + 定时探测）、收件箱（引用计数删暂存、rename 前验 sha256）。
   - `moonbit/api/direct.mbt`：9 条 `/api/direct` 路由全部注册（zip 也注册，回 503；send-path 走提权门）；查询串手动解析（mocket 的 `query()` 会折叠重复键，多设备投送靠重复 `deviceIds`）；body 与查询串双兼容取目标设备。大文件上传/下载与 Node/Rust 同款流式：`POST /api/direct/file` 在 mocket `read_all` 之前从连接上分流（`ws.mbt` 的 `forward_http`），边收边写暂存、边算指纹；下载走自写的流式响应体，常量内存。三处量盘守卫（上传暂存 507、提议到达与接受回执的 `direct-result` error）与 `DIRECT_MAX_FILE_BYTES`/配额口径一致（`direct/disk.c` 提供 statvfs；`moon test` 只链接本包 stub，故与 api 包同名函数按包各留一份符号）。按本机路径发送同样落地：先解析体再过提权门，`external` 全链贯通（只读不删、不进离线队列、续传台账带 `external`）。
   - cliapp 装配（`cliapp/directwire.mbt` + entry/peers 接线）：`DirectChannels` 现取通道表 + `DirectBoxes` 入站串行箱（单队列单泵，处理顺序与 Node 单线程事件循环一致）+ `on_peer_online` 补发 / `on_peer_offline` 半截转暂停；`direct1` 随之宣告。MoonBit 的 `close()` 未接优雅关闭（shutdown 直接退出），半截文件留给下次启动的 `loadResume` 按「盘上长度」口径收 —— 台账本来就提前落盘，语义不丢。
-  - **刻意缺口**：zip 打包与「另存到指定目录」（saveTo）未实现，对应入口回 503；`status.direct.zip = false`，前端按能力声明门控，不会触发。前端零改动。
+  - **2026-12-04 zip 打包落地**：`moonbit/direct/zipstore.mbt`（最小 ZIP 写入器：store 模式 + 数据描述符，
+    与 Node `src/zip.ts` 逐字段同构；CRC-32 查表增量计算，读源文件恒定 256KB 内存）+ 暂存区
+    （`zip-<batch>/NNN.dat` 槽名 + `manifest.json`，与 Node/Rust 同形；清单坏当空批回 404）。
+    `api/direct.mbt` 的 `?zip=<batch>` 上传分支收满后挪进批次目录（优先 rename），POST 入口读清单
+    → 100MB 总量校验 → 打包 → 清暂存 → 按 batchId 投送。产物经系统 `unzip -t` 校验，中文文件名
+    可还原。**刻意缺口只剩「另存到指定目录」（saveTo）**，对应入口回 503，前端按能力声明门控。
   - 对拍：`moonbit/scripts/gen-direct-fixture.mjs` 直接吃 Rust 侧那份 `direct-wire.json`（三后端共用同一份事实源），产出 `moonbit/net/direct_fixture.mbt`；`direct_fixture_test.mbt` 断言六类控制消息**解码 → 重编码逐字节还原**、分片帧同 key 解码头体一致。此前踩过一处：MoonBit 的 `Json::number` 缺省走 Double 编码，大整数（时间戳/字节数）可能变科学计数法，`set_u64` 一律显式给十进制 repr 钉死。

@@ -23,11 +23,29 @@ pub const DIRECT_RESUME_TTL_MS : Int64 = 600000
 
 pub const DISK_GUARD_MIN_FREE_BYTES : Int64 = 268435456
 
+pub const ZIP_MAX_BYTES : Int64 = 104857600
+
 pub fn fmt_bytes(Int64) -> String
 
 pub fn free_bytes_at(String) -> Int64?
 
 pub fn is_safe_id(String) -> Bool
+
+pub async fn write_zip(String, Array[ZipEntry]) -> Result[ZipResult, String]
+
+pub fn zip_archive_name(String?) -> String
+
+pub fn zip_batch_dir(String, String) -> String
+
+pub async fn zip_stage_drop(String, String) -> Unit
+
+pub async fn zip_stage_entries(String, String) -> Array[ZipStageEntry]
+
+pub fn zip_stage_file_path(String, String, String) -> String
+
+pub async fn zip_stage_put(String, String, String, Int64, String) -> Result[Int32, String]
+
+pub async fn zip_sweep_staging(String) -> Unit
 
 // Errors
 
@@ -118,6 +136,23 @@ pub(all) struct DirectTransport {
 type Incoming
 
 type Outgoing
+
+pub(all) struct ZipEntry {
+  name : String
+  path : String
+  size : Int64
+}
+
+pub(all) struct ZipResult {
+  size : Int64
+  sha256 : String
+}
+
+pub(all) struct ZipStageEntry {
+  name : String
+  file : String
+  size : Int64
+}
 
 // Type aliases
 

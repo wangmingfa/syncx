@@ -116,7 +116,7 @@ pub fn DirectService::snapshot_json(self : DirectService) -> Json {
   map.set("inbox", Json::array(inbox))
   map.set("pending", Json::array(pending))
   map.set("transfers", Json::array(transfers))
-  map.set("zip", Json::boolean(false))
+  map.set("zip", Json::boolean(true))
   map.set("maxFileBytes", Json::number(DIRECT_MAX_FILE_BYTES.to_double()))
   map.set("sendByPath", Json::boolean(true))
   Json::object(map)

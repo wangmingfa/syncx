@@ -3,8 +3,9 @@ using @mocket {trait Responder}
 
 /// 设备间直发的 HTTP 面(ADR-0028):本机浏览器 → 本机 daemon → 已握手 P2P
 /// 会话。语义与 Node `src/api/routes/direct.ts` 逐条对齐;差异(刻意):
-///  - zip 打包未实现,对应入口回 503 ——
-///    前端按 `status.direct.zip === true` 决定是否显示打包勾选,不会触发;
+///  - 打包投送分两步:每个文件先 `POST /api/direct/file?zip=<batch>` 落进
+///    `<inbox>/.tmp/zip-<batch>/` 暂存,再由 `POST /api/direct/zip` 打成一个
+///    store 包、按普通文件一次性投送(与 Node/Rust 同一套批次协议);
 ///  - 上传与下载都走流式(单文件上限 10GB,见 direct 包):
 ///    · `POST /api/direct/file` 由 `stream_direct_upload` 在 ws.mbt 的通用缓冲
 ///      之前接管 —— mocket 的请求体是整读进内存的,10GB 走那条路会直接 OOM;
@@ -290,15 +291,9 @@ pub async fn try_direct_routes(
   }
   // POST /api/direct/file 不在这里:ws.mbt 在整读请求体之前把它分流给
   // stream_direct_upload(10GB 不能进 mocket 的缓冲)。
-  // POST /api/direct/zip : 打包投送(MoonBit 未实现,按能力声明 zip:false 回 503)
+  // POST /api/direct/zip : 打包投送(把暂存的一批文件打成一个 store 包再发)
   if path == "/api/direct/zip" {
-    return Some(
-      json_error(
-        event,
-        @mocket.ServiceUnavailable,
-        "当前后端不支持打包投送",
-      ),
-    )
+    return Some(handle_direct_zip(event, direct, transport_of))
   }
   None
 }
@@ -900,6 +895,137 @@ fn status_reason(code : Int32) -> String {
 
 ///|
 /// 直接往连接写一条 JSON 响应(流式上传分支绕开 mocket,没有 HttpResponse 可借)。
+/// POST /api/direct/zip:body `{batch, deviceId?, deviceIds?, name?}`。
+/// 把一批暂存文件打成一个 store 包,按普通文件一次性投送(ADR-0028 第 16
+/// 条)。流程与 Node 对齐:读清单 → 总量校验 → 打包 → 清暂存 → 逐台投送;
+/// 暂存目录在打包成功后就没了用处,无论投送成败都清(源文件进了包)。
+async fn handle_direct_zip(
+  event : @mocket.MocketEvent,
+  direct : @direct.DirectService,
+  transport_of : (String) -> @direct.DirectTransport?,
+) -> &Responder {
+  let parsed = direct_json_object(event) catch { _ => None }
+  let obj = match parsed {
+    Some(obj) => obj
+    None => return json_error(event, @mocket.BadRequest, "invalid json body")
+  }
+  let batch = match obj.get("batch") {
+    Some(String(raw)) => raw.trim().to_owned()
+    _ => ""
+  }
+  // 目标设备:body 里的 deviceId / deviceIds 两种形态都认(Node 同口径)。
+  let raw_targets : Array[String] = []
+  match obj.get("deviceId") {
+    Some(String(raw)) =>
+      if raw.trim() != "" {
+        raw_targets.push(raw.trim().to_owned())
+      }
+    _ => ()
+  }
+  match obj.get("deviceIds") {
+    Some(Array(values)) =>
+      for value in values {
+        match value {
+          String(raw) =>
+            if raw.trim() != "" {
+              raw_targets.push(raw.trim().to_owned())
+            }
+          _ => ()
+        }
+      }
+    _ => ()
+  }
+  let ids = dedup_targets(raw_targets)
+  if !@direct.is_safe_id(batch) ||
+    ids.length() == 0 ||
+    ids.length() > DIRECT_MAX_TARGETS {
+    return json_error(
+      event,
+      @mocket.BadRequest,
+      "需要批次号与 1 ~ 20 台目标设备",
+    )
+  }
+  let entries = @direct.zip_stage_entries(direct.tmp_dir(), batch)
+  if entries.length() == 0 {
+    return json_error(
+      event,
+      @mocket.NotFound,
+      "这批文件还没有暂存内容（可能已发送或暂存已过期）",
+    )
+  }
+  let mut total : Int64 = 0L
+  for entry in entries {
+    total += entry.size
+  }
+  if total > @direct.ZIP_MAX_BYTES {
+    return json_error(
+      event,
+      @mocket.BadRequest,
+      "打包后约 \{@direct.fmt_bytes(total)},超过单文件上限 \{@direct.fmt_bytes(@direct.ZIP_MAX_BYTES)}",
+    )
+  }
+  // 包名:用户在发送弹窗里填的名字(可空 → 按本机时间给默认名)。
+  let archive_name = match obj.get("name") {
+    Some(String(raw)) => @direct.zip_archive_name(Some(raw))
+    _ => @direct.zip_archive_name(None)
+  }
+  let archive = match direct.new_staging_path() {
+    Some(path) => path
+    None =>
+      return json_error(event, @mocket.InternalServerError, "无法生成本地暂存路径")
+  }
+  let zip_entries : Array[@direct.ZipEntry] = []
+  for entry in entries {
+    zip_entries.push({
+      name: entry.name,
+      path: @direct.zip_stage_file_path(direct.tmp_dir(), batch, entry.file),
+      size: entry.size,
+    })
+  }
+  let built = match @direct.write_zip(archive, zip_entries) {
+    Ok(result) => result
+    Err(message) => {
+      // 半截包没有接管者:自己清掉,错误原样回给前端。
+      @fs.remove(archive) catch {
+        _ => ()
+      }
+      return json_error(event, @mocket.BadRequest, message)
+    }
+  }
+  // 暂存目录已经没用了:源文件进了包,包由 direct 服务接管。
+  @direct.zip_stage_drop(direct.tmp_dir(), batch)
+  // 打包批次沿用原 batchId:接收端把整包合成一张卡,回执逐条下发。
+  let results = dispatch_direct(ids, transport_of, (device_id, tx) => {
+    match
+      direct.send_file(
+        device_id,
+        archive_name,
+        archive,
+        built.size,
+        built.sha256,
+        tx,
+        batch_id=Some(batch),
+      ) {
+      Ok(ack) => Ok(ack)
+      Err(message) => Err(message)
+    }
+  })
+  // 一笔都没发出去时没有服务接管包文件,这里自己清理。
+  let mut started = false
+  for row in results {
+    match row {
+      Object(fields) => if fields.get("id") is Some(_) { started = true }
+      _ => ()
+    }
+  }
+  if !started {
+    @fs.remove(archive) catch {
+      _ => ()
+    }
+  }
+  send_direct_batch(ids, results)
+}
+
 async fn respond_json(
   conn : @http.ServerConnection,
   code : Int32,
@@ -1038,9 +1164,16 @@ pub async fn stream_direct_upload(
     Some(batch) => batch
     None => ""
   }
-  // 打包模式未实现:诚实回 503,与能力声明(zip:false)一致
-  if direct_query_values(query, "zip").length() > 0 {
-    respond_json(conn, 503, "当前后端不支持打包投送")
+  // 打包模式:浏览器带 zip=<batch> 时只进暂存目录,凑齐一批后由
+  // POST /api/direct/zip 统一打包投送(与 Node 同一套批次协议;目标设备
+  // 此刻还没选,ids 的校验跳过)。空值视同没带,与 Node 的 get() 语义一致。
+  let zip_batch = match direct_query_values(query, "zip").get(0) {
+    Some(value) => value
+    None => ""
+  }
+  let zip_mode = zip_batch != ""
+  if zip_mode && !@direct.is_safe_id(zip_batch) {
+    respond_json(conn, 400, "批次号格式不正确")
     conn.close()
     return
   }
@@ -1051,7 +1184,8 @@ pub async fn stream_direct_upload(
     conn.close()
     return
   }
-  if ids.length() == 0 || ids.length() > DIRECT_MAX_TARGETS {
+  // 打包模式不指定目标设备:目标由打包入口统一给出。
+  if !zip_mode && (ids.length() == 0 || ids.length() > DIRECT_MAX_TARGETS) {
     respond_json(
       conn, 400, "需要 1 ~ 20 台目标设备及合法的文件参数",
     )
@@ -1080,6 +1214,62 @@ pub async fn stream_direct_upload(
         return
       }
     None => ()
+  }
+  // 打包模式:先按普通上传收满整份文件,再挪进批次目录并记清单。
+  // 收体沿用同一套流式管线(10GB 不能整读),挪动交给 zip_stage_put
+  // (优先 rename,失败退回复制),清单由它维护并返回本批累计数。
+  if zip_mode {
+    let staging = match direct.new_staging_path() {
+      Some(path) => path
+      None => {
+        respond_json(conn, 500, "无法生成本地暂存路径")
+        conn.close()
+        return
+      }
+    }
+    let file = @fs.open(staging, mode=WriteOnly, create_mode=CreateNew) catch {
+      e => {
+        respond_json(conn, 400, "暂存文件写入失败:\{e}")
+        conn.close()
+        return
+      }
+    }
+    let staged = stage_stream(body_reader, file, size)
+    file.close()
+    match staged {
+      Err(message) => {
+        @fs.remove(staging) catch {
+          _ => ()
+        }
+        respond_json(conn, 400, message)
+        conn.close()
+      }
+      Ok(_) =>
+        match @direct.zip_stage_put(direct.tmp_dir(), zip_batch, name, size, staging) {
+          Err(message) => {
+            // 挪动失败时源文件还在暂存:没有接管者,自己清掉。
+            @fs.remove(staging) catch {
+              _ => ()
+            }
+            respond_json(conn, 400, message)
+            conn.close()
+          }
+          Ok(count) => {
+            // 响应与 Node 同形:前端靠 staged/count 提示「已收 N 个,待打包」。
+            let body : Map[String, Json] = Map([])
+            body.set("staged", Json::boolean(true))
+            body.set("count", Json::number(count.to_double()))
+            body.set("name", Json::string(name))
+            body.set("size", Json::number(size.to_double()))
+            respond_json_body(
+              conn,
+              200,
+              Json::object(body).stringify(),
+            )
+          }
+        }
+    }
+    return
   }
   let staging = match direct.new_staging_path() {
     Some(path) => path

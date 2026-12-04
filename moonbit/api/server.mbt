@@ -1014,8 +1014,7 @@ pub fn build_app(options : ApiOptions) -> @mocket.App {
   app.get("/favicon.ico", _event => @mocket.HttpResponse(@mocket.NoContent))
   // 设备间直发(ADR-0028):浏览器 → 本机 daemon → 已握手 P2P 会话。
   // 全部指向同一分发器,由它按 url 细分(与 Node src/api/routes/direct.ts
-  // 逐条对齐,见 direct.mbt;zip 是 POST 打包入口,MoonBit 未实现也注册 ——
-  // 路由在,回 503,前端按 status.direct.zip === false 根本不会发)。
+  // 逐条对齐,见 direct.mbt;zip 是 POST 打包入口,暂存协议见 direct.mbt)。
   app.get("/api/direct/inbox", event => dispatch_direct_routes(options, event))
   app.get("/api/direct/inbox/:id/content", event => {
     dispatch_direct_routes(options, event)

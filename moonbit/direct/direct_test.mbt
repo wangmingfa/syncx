@@ -381,7 +381,7 @@ async test "direct: 快照申报 10GB 上限与按路径发送能力" {
     _ => abort("快照缺少 maxFileBytes")
   }
   assert_true(json_field(snap, "sendByPath") is Some(True))
-  assert_true(json_field(snap, "zip") is Some(False))
+  assert_true(json_field(snap, "zip") is Some(True))
 }
 
 ///|
