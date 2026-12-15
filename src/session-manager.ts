@@ -313,6 +313,14 @@ const GIT_NOTIFY_MAX_RESENDS = 5;
  */
 const GIT_AUTO_COMMIT_MAX_ATTEMPTS = 5;
 const GIT_AUTO_COMMIT_RETRY_MS = 60_000;
+/**
+ * 「工作树干净」的观察期:提交通知走控制面、文件内容走数据面,通知常早到几秒。
+ * 收到通知却看到干净工作树时,不能立刻判 nothing-to-commit 并结算(结算不可逆:
+ * 清空通知 + 推基线,内容随后落盘就再也无人提交)。先按此时长保留通知与基线,
+ * 内容一到就走正常镜像提交;期满仍干净才认作真·无变更。取 git-check 节拍的
+ * 两倍,给「通知到达 → 首个块开始接收」的 gap 留出至少一轮扫描的余量。
+ */
+const GIT_CLEAN_WORKTREE_GRACE_MS = 10_000;
 
 /** 一个共享目录的运行期状态:索引、执行器与本地索引,随配置热重载增删。 */
 export interface FolderState {
@@ -417,6 +425,12 @@ export interface FolderState {
    * 自愈时钟,到点强制放行(见 flushPendingGitNotify)。
    */
   gitDrainSince?: number;
+  /**
+   * 「工作树干净」首次被观察到的时刻(见 GIT_CLEAN_WORKTREE_GRACE_MS)。通知先于
+   * 内容到达时工作树暂时干净,不据此立刻结算,而是观察一个短窗口等内容落盘。
+   * 内容到达 / 结算 / 新通知覆盖旧槽 / 暂停时清空,观察期内基线保持不动。
+   */
+  gitCleanSince?: number;
   /**
    * 当前挂起通知的自动提交尝试次数与退避到点时刻(见 GIT_AUTO_COMMIT_MAX_ATTEMPTS)。
    * 本地提交失败不丢通知 —— 工作树里的内容还在,重试就能补上;退避是为了持久性失败
@@ -2243,6 +2257,7 @@ export class SyncSessionManager {
       if (this.folderPausedNow(folder) || this.gitBlockedByIdentity(folder)) {
         folder.gitDrainWarned = false;
         folder.gitDrainSince = undefined;
+        folder.gitCleanSince = undefined; // 中场休息:干净观察计时清零,恢复后重新起算
         continue;
       }
       // 剔除重写进行中(与推送互斥的 gitRewriteRunning 闸,见 stripGitCoAuthoredUnpushed):
@@ -2307,7 +2322,22 @@ export class SyncSessionManager {
         );
       }
       const { msg } = pending;
+      // 工作树此刻干净,不等于通知对应的内容「真不需要提交」:通知走控制面、
+      // 文件走数据面,前者常早到几秒(2026-12-15 实测:通知 09:01:06、内容 09:01:11
+      // 才落盘)。旧逻辑在此立即 settle + 推基线 —— 内容随后落盘时通知已清、基线已
+      // 等于 HEAD(内容落盘不是 commit,「新提交检测」看不到),再无机制补这笔,工作树
+      // 永久脏。改为先观察一个短窗口:期间保留通知与基线,内容一到就走下面的正常
+      // 镜像提交;观察期满仍干净才认作真·无变更并结算。
+      if (folder.gitCleanSince === undefined) {
+        folder.gitCleanSince = now;
+        this.logger.info(
+          `git auto-commit deferred: worktree clean, awaiting data-plane content: ${folder.id} (from ${msg.fromDeviceId}) "${msg.commitMessage.split('\n')[0]}"`,
+        );
+      }
       if (!(await hasUncommittedChanges(folder.path))) {
+        if (now - folder.gitCleanSince < GIT_CLEAN_WORKTREE_GRACE_MS) continue; // 观察期内不结算
+        // 观察期满仍是干净的:确实没有内容要落 —— 按原口径结算并推进基线
+        folder.gitCleanSince = undefined;
         this.logger.info(
           `git auto-commit skipped (nothing to commit): ${folder.id} (from ${msg.fromDeviceId}) "${msg.commitMessage.split('\n')[0]}"`,
         );
@@ -2315,6 +2345,8 @@ export class SyncSessionManager {
         this.setGitBaseline(folder, await getLastCommitHash(folder.path));
         continue;
       }
+      // 工作树已有内容(数据面落盘):清掉干净观察计时,走下面的正常镜像提交
+      folder.gitCleanSince = undefined;
       /* ── 机制一:结算前逐文件内容对齐(宁缺勿错)──
        * 台账排空只证明「没有在途接收」,不证明「内容已经落齐」:对端镜像提交把
        * 半途内容定格(消息对、内容错)的事故里,认领早已释放、结算闸门一路放行,
@@ -2438,6 +2470,7 @@ export class SyncSessionManager {
     folder.pendingGitNotify = null;
     folder.gitAutoCommitAttempts = 0;
     folder.gitAutoCommitRetryAt = undefined;
+    folder.gitCleanSince = undefined;
     this.clearFolderError(folder.id, { onlyKind: 'git-auto-commit' });
   }
 
@@ -2791,9 +2824,10 @@ export class SyncSessionManager {
       };
     }
     folder.pendingGitNotify = { msg: merged, viaDeviceId: hopDeviceId };
-    // 新消息覆盖旧槽:上一笔的失败次数与退避一起归零,让新消息立刻试一次
+    // 新消息覆盖旧槽:上一笔的失败次数、退避与干净观察计时一起归零,让新消息立刻试一次
     folder.gitAutoCommitAttempts = 0;
     folder.gitAutoCommitRetryAt = undefined;
+    folder.gitCleanSince = undefined;
     this.logger.info(
       `git-commit-notify queued: ${folderId} (from ${fromDeviceId}) "${msg.commitMessage.split('\n')[0]}"`,
     );

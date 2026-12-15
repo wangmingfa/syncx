@@ -310,7 +310,13 @@ describe('git auto-commit deferred until receive ledger drains', async () => {
     // 对端提交的内容早已落地并随上一笔结算提交过:工作树干净
     internals.onGitCommitNotify(notify(head, 'docs: 已落地的提交'));
     await internals.flushPendingGitNotify();
+    // 干净工作树先观察一个短窗口:通知可能早于数据面内容,不立即结算
     expect(commitCount(share)).toBe(1);
+    expect(folder.pendingGitNotify).not.toBeNull();
+    expect(folder.lastCommitHash).toBeNull(); // 观察期内基线不动(初始未推,不能被结算提前顶到 head)
+    // 观察期满仍干净 → 真·nothing to commit:结算并推进基线
+    folder.gitCleanSince = Date.now() - 20_000;
+    await internals.flushPendingGitNotify();
     expect(folder.pendingGitNotify).toBeNull();
     // 基线推进到当前 HEAD:不推的话下一轮会把它误判成待广播的新提交
     expect(folder.lastCommitHash).toBe(head);
@@ -633,6 +639,51 @@ describe('git auto-commit waits for the initial index exchange to settle', async
     // 封顶只针对「交换/来源」:认领的挡法有保鲜期自愈,不参与该时钟
     expect(commitCount(share)).toBe(1);
     expect(folder.pendingGitNotify).not.toBeNull();
+
+    (manager as unknown as { close(): void }).close();
+  });
+});
+
+/**
+ * 2026-12-15 事故:通知走控制面先到、文件内容走数据面后落(实测通知 09:01:06、
+ * 内容 09:01:11)。连接刚建立时指纹匹配又让「初始索引交换未落定」挡法失效,
+ * 三道挡法全空,旧逻辑在干净工作树上立即判 nothing-to-commit、清通知 + 推基线 ——
+ * 内容随后落盘就再无人提交,工作树永久脏。干净工作树观察期为此兜底。
+ */
+describe('git auto-commit gives the data plane a grace window when the notify beats the content', async () => {
+  it.skipIf(!HAS_GIT)('defers on a clean worktree, then commits once the content lands within the window', async () => {
+    const { share, manager, folder } = boot('full');
+    const internals = manager as unknown as Internals;
+
+    // 通知先到,内容还没经数据面落盘 —— 工作树此刻干净
+    internals.onGitCommitNotify(notify('9'.repeat(40), 'feat: 远端先到的提交', ['late.txt']));
+    await internals.flushPendingGitNotify();
+    expect(commitCount(share)).toBe(1);
+    expect(folder.pendingGitNotify).not.toBeNull();
+    // 基线不能提前推(初始为 null),否则内容落盘后这笔就没人对账了
+    expect(folder.lastCommitHash).toBeNull();
+
+    // 5 秒后内容才落地(land = 写盘 + 写本机索引,见 helper)
+    land(folder, share, 'late.txt', 'arrived after the notify');
+    await internals.flushPendingGitNotify();
+    expect(commitCount(share)).toBe(2);
+    expect(git(share, ['log', '-1', '--format=%s'])).toBe('feat: 远端先到的提交');
+    expect(folder.pendingGitNotify).toBeNull();
+    expect(git(share, ['status', '--porcelain'])).toBe('');
+
+    (manager as unknown as { close(): void }).close();
+  });
+
+  it.skipIf(!HAS_GIT)('still settles as nothing-to-commit once the grace window expires', async () => {
+    const { share, manager, folder } = boot('full');
+    const internals = manager as unknown as Internals;
+
+    // 通知到了但内容始终不来:观察期不能无限挂住通知
+    internals.onGitCommitNotify(notify('8'.repeat(40), 'feat: 内容始终没到', ['never.txt']));
+    folder.gitCleanSince = Date.now() - 20_000; // 拨钟:观察期已满且工作树仍干净
+    await internals.flushPendingGitNotify();
+    expect(commitCount(share)).toBe(1);
+    expect(folder.pendingGitNotify).toBeNull();
 
     (manager as unknown as { close(): void }).close();
   });
