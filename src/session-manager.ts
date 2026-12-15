@@ -76,7 +76,7 @@ import { hasRoutableInterface } from './net/offline-probe.js';
 import { isSelfPeerUrl, localInterfaceAddresses } from './net/peer-address.js';
 import { CAP_BINARY1, CAP_DIRECT1, CAP_INDEX_CHUNK1 } from './handshake.js';
 import type { DirectControlMessage, DirectService, DirectTransport } from './direct.js';
-import { isGitRepo, getLastCommitHash, getCommitInfo, hasUncommittedChanges, autoCommit, workTreeContentAligned, getUncommittedChanges, readFileAtHead, readFileAt, listCommitFiles, getCommitParents, isCommitHash, listRecentCommits, countUnpushedCommits, listUnpushedCommits, GIT_UNPUSHED_LIMIT, gitPush, findGitIndexLock, removeGitIndexLock, getUpstreamCommitHash, listRawCommitMessages, rewriteCommitMessages, type CommitInfo, type GitChangeEntry, type GitCommitEntry, type GitCommitFileEntry, type GitPushResult, type HeadReadResult, type GitIndexLockInfo, type GitIndexLockRemoveResult } from './git-monitor.js';
+import { isGitRepo, getLastCommitHash, getCommitInfo, decodeGitPath, hasUncommittedChanges, autoCommit, workTreeContentAligned, getUncommittedChanges, readFileAtHead, readFileAt, listCommitFiles, getCommitParents, isCommitHash, listRecentCommits, countUnpushedCommits, listUnpushedCommits, GIT_UNPUSHED_LIMIT, gitPush, findGitIndexLock, removeGitIndexLock, getUpstreamCommitHash, listRawCommitMessages, rewriteCommitMessages, type CommitInfo, type GitChangeEntry, type GitCommitEntry, type GitCommitFileEntry, type GitPushResult, type HeadReadResult, type GitIndexLockInfo, type GitIndexLockRemoveResult } from './git-monitor.js';
 import { scanEmptyDirs, removeEmptyDirs, type EmptyDirScanResult, type EmptyDirDeleteResult } from './empty-dirs.js';
 
 /** scheduleVerdictFor 的结论:此刻该不该同步、被哪一层挡住、下一个边界何时。 */
@@ -200,7 +200,9 @@ function readGitPending(folderId: string, r: GitCommitPendingRecord | undefined)
       folderId,
       commitHash: r.commitHash,
       commitMessage: r.commitMessage,
-      changedFiles: Array.isArray(r.changedFiles) ? r.changedFiles : [],
+      // 兼容存量/旧对端写入的 git 引号转义路径(中文名被 core.quotepath 转成
+      // `"...\346\265\201..."`),还原时解码成真实路径;已是真实路径则幂等。
+      changedFiles: Array.isArray(r.changedFiles) ? r.changedFiles.map(decodeGitPath) : [],
       ...(typeof r.diffStat === 'string' ? { diffStat: r.diffStat } : {}),
       ...(Array.isArray(r.commitSubjects) ? { commitSubjects: r.commitSubjects.filter((s) => typeof s === 'string' && s) } : {}),
       parentHash: typeof r.parentHash === 'string' ? r.parentHash : '',
@@ -216,7 +218,9 @@ function readGitPending(folderId: string, r: GitCommitPendingRecord | undefined)
 function readGitDeferredMirror(r: GitDeferredMirrorRecord | undefined): GitDeferredMirrorRecord | null {
   if (!r || typeof r.hash !== 'string' || !r.hash) return null;
   if (typeof r.message !== 'string') return null;
-  const files = Array.isArray(r.files) ? r.files.filter((s) => typeof s === 'string' && s) : [];
+  // 存量台账可能存着 git 引号转义的中文名路径(见 decodeGitPath),还原时解码,
+  // 否则 healDeferredGitMirror 拿转义串查不到本机索引、永远自愈不了。
+  const files = Array.isArray(r.files) ? r.files.filter((s) => typeof s === 'string' && s).map(decodeGitPath) : [];
   if (files.length === 0) return null;
   return { hash: r.hash, message: r.message, files };
 }
@@ -2784,6 +2788,12 @@ export class SyncSessionManager {
    * 对账「承载它的会话是否还在」——中继场景下消息署名的来源设备未必与本机直连。
    */
   private onGitCommitNotify(msg: Extract<ControlMessage, { kind: 'git-commit-notify' }>, hopDeviceId?: string): void {
+    // 对端可能未升级、仍发 git 引号转义的中文名路径("docs/\346\265\201...")。
+    // 在入口一次性解码成真实路径:后续内容对齐(localIndex.get)、镜像 stage、
+    // 台账落盘、向第三跳广播全都拿到真路径,一处收口全链路生效。
+    if (msg.changedFiles.some((p) => p.startsWith('"'))) {
+      msg = { ...msg, changedFiles: msg.changedFiles.map(decodeGitPath) };
+    }
     const { fromDeviceId, folderId, commitHash } = msg;
 
     const folder = this.folderStates.find((f) => f.id === folderId);

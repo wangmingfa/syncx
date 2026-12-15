@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import {
   autoCommit,
   countUnpushedCommits,
+  decodeGitPath,
   findGitIndexLock,
   removeGitIndexLock,
   getCommitInfo,
@@ -931,5 +932,41 @@ describe('index.lock residue', async () => {
     } finally {
       rmDir(dir);
     }
+  });
+});
+
+describe('decodeGitPath: git core.quotepath 引号八进制路径还原', () => {
+  // String.raw 保留字面反斜杠 —— git 输出的是「反斜杠+三位八进制」四个字符,
+  // 普通字符串里写 '\346' 会被 JS 解析成单个字符 U+00E6,那不是 git 的真实输出。
+  it('把中文名的引号转义串还原成真实 UTF-8 路径', () => {
+    expect(decodeGitPath(String.raw`"docs/\346\265\201\346\230\237\350\257\255\350\250\200-v1.md"`)).toBe(
+      'docs/流星语言-v1.md',
+    );
+  });
+
+  it('还原 git 事故里的两个真实文件名', () => {
+    expect(decodeGitPath(String.raw`"docs/design/\346\265\201\346\230\237\350\257\255\350\250\200TLS\345\270\247\351\223\276\350\256\276\350\256\241-v1.md"`)).toBe(
+      'docs/design/流星语言TLS帧链设计-v1.md',
+    );
+    expect(decodeGitPath(String.raw`"docs/design/\346\265\201\346\230\237\350\257\255\350\250\200\351\224\231\350\257\257\350\267\257\345\276\204\350\256\276\350\256\241-v1.md"`)).toBe(
+      'docs/design/流星语言错误路径设计-v1.md',
+    );
+  });
+
+  it('已是真实路径(中文/ASCII)时幂等', () => {
+    expect(decodeGitPath('docs/流星语言-v1.md')).toBe('docs/流星语言-v1.md');
+    expect(decodeGitPath('crates/lx/src/main.rs')).toBe('crates/lx/src/main.rs');
+  });
+
+  it('处理 C 风格转义(制表)与中文混合路径', () => {
+    // git core.quotepath 把制表符输出成 C 风格 \t,中文仍走八进制
+    expect(decodeGitPath(String.raw`"docs/a b\t\346\265\201.md"`)).toBe('docs/a b\t流.md');
+  });
+
+  it('畸形输入原样返回,绝不把路径改坏', () => {
+    expect(decodeGitPath(String.raw`"docs/\999bad"`)).toBe(String.raw`"docs/\999bad"`); // 非法转义
+    // 结尾孤立反斜杠:模板字符串里反斜杠会转义反引号,这里用普通字符串拼一个字面反斜杠
+    const trailingBackslash = '"docs/trailing\\';
+    expect(decodeGitPath(trailingBackslash)).toBe(trailingBackslash);
   });
 });

@@ -175,6 +175,58 @@ export async function getLastCommitHash(folderPath: string): Promise<string | nu
 }
 
 /**
+ * 把 git 引号转义的路径还原成真实 UTF-8 路径。
+ *
+ * git 在 core.quotepath=true(默认)下,把含非 ASCII 字节的路径输出成 C 风格引号串:
+ * 整串被双引号包裹,非 ASCII 字节写成 `\nnn`(三位八进制),如
+ *   "docs/design/\346\265\201...-v1.md"  →  docs/design/流星...-v1.md
+ * 这类路径一旦被当作真实路径去查本机索引(localIndex.get)、做工作树内容对齐
+ * (workTreeContentAligned)、或 `git add -- <path>`,全部对不上 —— 表现为中文名文件
+ * 在镜像提交里被误判「内容未对齐」而漏提交(2026-12-15 流星语言设计文档实测)。
+ *
+ * 输入已是真实路径(不以引号开头)时原样返回,幂等。git 的转义字节序列按 UTF-8 还原;
+ * 无法解码(畸形引号串)也原样返回,绝不把路径改坏。
+ */
+export function decodeGitPath(p: string): string {
+  if (p.length < 2 || p[0] !== '"' || p[p.length - 1] !== '"') return p;
+  const inner = p.slice(1, -1);
+  // 逐字节收集:ASCII 字面量直接取码点,\nnn 是八进制字节,\\ \" \n 等是常见转义
+  const bytes: number[] = [];
+  // 键是「反斜杠之后那一个字符」(反斜杠已在上面 ++i 吃掉):C 风格单字母转义。
+  // 注意不能写成 '\t' —— JS 会把它解释成真的制表符字符,而 git 输出的是反斜杠+t 两个字符。
+  const escaped: Record<string, number> = {
+    '\\': 0x5c, '"': 0x22, t: 0x09, n: 0x0a, r: 0x0d, b: 0x08, f: 0x0c, v: 0x0b, a: 0x07,
+  };
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i]!;
+    if (ch !== '\\') {
+      bytes.push(...Buffer.from(ch, 'utf8'));
+      continue;
+    }
+    const next = inner[++i];
+    if (next === undefined) return p; // 末尾孤立反斜杠:畸形,原样返回
+    if (next >= '0' && next <= '7') {
+      // 八进制,git 固定三位; tolerant 读到第三位
+      let oct = next;
+      while (oct.length < 3 && i + 1 < inner.length && inner[i + 1]! >= '0' && inner[i + 1]! <= '7') {
+        oct += inner[++i];
+      }
+      bytes.push(parseInt(oct, 8));
+    } else if (next in escaped) {
+      bytes.push(escaped[next]!);
+    } else {
+      return p; // 未知转义:宁可原样返回,不改坏路径
+    }
+  }
+  try {
+    // TextDecoder fatal:非法 UTF-8 字节序列视为解码失败 → 原样返回
+    return new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(bytes));
+  } catch {
+    return p;
+  }
+}
+
+/**
  * 收集两个提交之间的信息。
  * @param fromHash 起始提交(不含)
  * @param toHash 结束提交(含)
@@ -229,8 +281,12 @@ export async function getCommitInfo(folderPath: string, fromHash: string, toHash
     // 旧路径缺失就意味着对端的镜像提交只 add 不删,旧文件从此挂在 worktree 当
     // 「已删除未提交」(2026-11-10 cli→cliapp 重构实测,徽标常驻改动 14)。禁用
     // rename 检测让两侧都进清单,git add 对旧路径按 index 条目 stage 删除。
+    // -z 让 git 输出 NUL 分隔的**未转义原始路径**:中文名不再被 core.quotepath 转成
+    // `"...\346\265\201..."`,否则这些假路径查不到本机索引、镜像提交时被误判未对齐
+    // 而漏提交(2026-12-15 实测)。-z 下路径不含引号,逐条 decode 是幂等兜底(兼容万一
+    // 对端/旧路径仍带引号)。
     const diffNameOnly = await gitRun(
-      ['diff', '--name-only', '--no-renames', `${fromHash}..${toHash}`],
+      ['diff', '--name-only', '-z', '--no-renames', `${fromHash}..${toHash}`],
       {
         cwd: folderPath,
         encoding: 'utf8',
@@ -240,7 +296,10 @@ export async function getCommitInfo(folderPath: string, fromHash: string, toHash
         maxBuffer: 1024 * 1024,
       },
     );
-    const changedFiles = diffNameOnly.split('\n').filter((s) => s.trim());
+    const changedFiles = diffNameOnly
+      .split('\0')
+      .filter((s) => s.trim())
+      .map(decodeGitPath);
 
     // 获取 diff stat(可选,信息展示用)
     let diffStat: string | undefined;

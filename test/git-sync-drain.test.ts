@@ -1726,3 +1726,77 @@ describe('git mirror commit aligns content before committing and heals drift aft
     (restarted.manager as unknown as { close(): void }).close();
   });
 });
+
+/**
+ * 2026-12-15 事故:中文名文件经 git core.quotepath 输出成 `"...\346\265\201..."`
+ * 这类引号八进制转义串,被当作真实路径去查本机索引/做内容对齐/git add 全部对不上,
+ * 于是同批同步里唯独这两个文件漏提交、且漂移台账自愈也永远失败。修法是源头 diff -z
+ * 取真实路径 + 接收端 decodeGitPath 统一解码(兼容未升级对端与存量台账)。
+ */
+describe('git auto-commit decodes git-quoted (Chinese) paths', async () => {
+  beforeAll(() => {
+    process.env.SYNCX_SCAN_INTERVAL_MS = '250';
+  });
+
+  const CN = 'docs/流星语言设计-v1.md';
+  // git core.quotepath=true 对上面路径的输出(可由 `git diff --name-only` 复核)。
+  // String.raw 保留字面反斜杠,否则 JS 会把 '\346' 解析成单个字符。
+  const CN_QUOTED = String.raw`"docs/\346\265\201\346\230\237\350\257\255\350\250\200\350\256\276\350\256\241-v1.md"`;
+
+  it.skipIf(!HAS_GIT)('mirrors a notify whose changedFiles carry git-escaped Chinese paths', async () => {
+    const { share, manager, folder } = boot('full');
+    const internals = manager as unknown as Internals;
+
+    // 内容按真实路径落盘(来自数据面);通知却带对端发来的转义路径
+    mkdirSync(join(share, 'docs'), { recursive: true });
+    land(folder, share, CN, '来自对端的设计稿');
+    internals.onGitCommitNotify(notify('d'.repeat(40), 'feat: 中文名设计文档', [CN_QUOTED]));
+    await internals.flushPendingGitNotify();
+
+    expect(commitCount(share)).toBe(2);
+    expect(git(share, ['log', '-1', '--format=%s'])).toBe('feat: 中文名设计文档');
+    // 真路径被 stage 进提交,工作树干净 —— 转义串既没进台账也没漏提交
+    expect(git(share, ['status', '--porcelain'])).toBe('');
+    expect(folder.gitDeferredMirror).toBeNull();
+    // core.quotepath=false 让 git show 也输出真实中文路径,便于断言提交里确实是真路径
+    const names = git(share, ['-c', 'core.quotepath=false', 'show', '--pretty=format:', '--name-only', 'HEAD']);
+    expect(names).toContain(CN);
+    expect(names).not.toContain('346');
+
+    (manager as unknown as { close(): void }).close();
+  });
+
+  it.skipIf(!HAS_GIT)('heals a persisted drift ledger whose files are git-escaped paths', async () => {
+    const { dir, share, manager, folder } = boot('full');
+
+    // 内容按真实路径落盘 + 索引条目落库(重启后 localIndex 从 sqlite 重建,要对得上)
+    const content = '迟到但对齐的设计稿';
+    mkdirSync(join(share, 'docs'), { recursive: true });
+    writeFileSync(join(share, CN), content);
+    const entry = entryFor(CN, content);
+    folder.localIndex.set(CN, entry);
+    folder.index.saveEntry(entry);
+
+    // 模拟存量:配置里漂移台账存的是转义路径(旧版本漏解码写进去的)
+    folder.gitDeferredMirror = { hash: 'e'.repeat(40), message: 'feat: 欠账的中文文档', files: [CN_QUOTED] };
+    const config = JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8')) as {
+      sharedFolders: Array<{ id: string; gitDeferredMirror?: unknown }>;
+    };
+    config.sharedFolders.find((f) => f.id === 'main')!.gitDeferredMirror = folder.gitDeferredMirror;
+    writeFileSync(join(dir, 'config.json'), JSON.stringify(config));
+    (manager as unknown as { close(): void }).close();
+
+    // 重启:台账还原时转义路径被解码成真路径
+    const restarted = reboot(dir);
+    expect(restarted.folder.gitDeferredMirror?.files).toEqual([CN]);
+
+    // 内容已到齐 → 自愈成功,收敛提交里是真路径,台账清空
+    await (restarted.manager as unknown as Internals).checkGitCommits();
+    expect(commitCount(share)).toBe(2);
+    expect(restarted.folder.gitDeferredMirror).toBeNull();
+    const names = git(share, ['-c', 'core.quotepath=false', 'show', '--pretty=format:', '--name-only', 'HEAD']);
+    expect(names).toContain(CN);
+
+    (restarted.manager as unknown as { close(): void }).close();
+  });
+});
