@@ -17,6 +17,17 @@ const { status, busy, setScheduleOverride } = useStatusContext();
 const panelOpen = ref(false);
 const minutes = ref(60);
 
+/**
+ * 正在提交的放行动作标识(如 'q60' / 'custom' / 'cancel'),null = 空闲。
+ *
+ * 另立本地状态而不是直接用全局 busy:一是 busy 是全页共用的,别的操作在跑时会让这几个
+ * 按钮凭空转起来;二是四个时长按钮 + 「开始」是同一个动作,只有按标识区分才能
+ * 「点哪个转哪个」(若用分钟数值,15 分钟和自定义 15 会一起转)。
+ */
+const pending = ref<string | null>(null);
+/** 有请求在飞:此时所有放行入口都不可再点(包了连点,也让后端不会收到重复写)。 */
+const submitting = computed(() => pending.value !== null);
+
 const QUICK = [15, 30, 60, 240];
 
 /**
@@ -61,9 +72,21 @@ const remainText = computed(() => {
     : `${m}:${String(s).padStart(2, '0')}`;
 });
 
-async function applyOverride(value: number): Promise<void> {
-  await setScheduleOverride(value);
-  panelOpen.value = false;
+/**
+ * 提交一次放行/取消。loading 挂在按钮上,持续到后端回话(或 20s 超时):
+ * 这个动作要重算全局暂停态,慢机器上确实会跑一阵,没反馈就会被当成「没点上」而反复点。
+ */
+async function applyOverride(value: number, tag: string): Promise<void> {
+  if (submitting.value) return;
+  pending.value = tag;
+  try {
+    const ok = await setScheduleOverride(value);
+    // 失败时面板留着:用户填的分钟数还在,改一下就能重试。
+    // 成功也不手动收起:放行生效后 overriding 转真,面板自己会隐掉。
+    if (ok && value > 0) panelOpen.value = false;
+  } finally {
+    pending.value = null;
+  }
 }
 </script>
 
@@ -81,8 +104,16 @@ async function applyOverride(value: number): Promise<void> {
       </span>
 
       <span class="sched-banner__actions">
-        <button v-if="overriding" class="sched-banner__cancel" :disabled="busy" @click="applyOverride(0)">取消放行</button>
-        <n-button v-else size="tiny" :disabled="busy" @click="panelOpen = !panelOpen">
+        <button
+          v-if="overriding"
+          class="sched-banner__cancel"
+          :disabled="busy || submitting"
+          @click="applyOverride(0, 'cancel')"
+        >
+          <span v-if="pending === 'cancel'" class="sched-banner__spin" aria-hidden="true"></span>
+          {{ pending === 'cancel' ? '取消中' : '取消放行' }}
+        </button>
+        <n-button v-else size="tiny" :disabled="busy || submitting" @click="panelOpen = !panelOpen">
           {{ panelOpen ? '收起' : '临时开启同步' }}
         </n-button>
       </span>
@@ -91,12 +122,19 @@ async function applyOverride(value: number): Promise<void> {
     <!-- 时长收在展开面板:低频,不该常驻占位 -->
     <div v-if="panelOpen && !overriding" class="sched-banner__panel">
       <span class="sched-banner__hint">放行时长</span>
-      <n-button v-for="q in QUICK" :key="q" size="tiny" :disabled="busy" @click="applyOverride(q)">
+      <n-button
+        v-for="q in QUICK"
+        :key="q"
+        size="tiny"
+        :disabled="busy || submitting"
+        :loading="pending === `q${q}`"
+        @click="applyOverride(q, `q${q}`)"
+      >
         {{ q < 60 ? `${q} 分钟` : `${q / 60} 小时` }}
       </n-button>
-      <n-input-number v-model:value="minutes" size="tiny" class="sched-banner__minutes" :min="1" :max="1440" :show-button="false" :disabled="busy" />
+      <n-input-number v-model:value="minutes" size="tiny" class="sched-banner__minutes" :min="1" :max="1440" :show-button="false" :disabled="busy || submitting" />
       <span class="sched-banner__hint">分钟</span>
-      <n-button size="tiny" type="primary" :disabled="busy || !minutes" @click="applyOverride(minutes ?? 60)">开始</n-button>
+      <n-button size="tiny" type="primary" :disabled="busy || submitting || !minutes" :loading="pending === 'custom'" @click="applyOverride(minutes ?? 60, 'custom')">开始</n-button>
       <p class="sched-banner__note">
         只解除时段限制,不会解除你手动暂停的目录,也不会绕过计费网络 / 低电量的自动挂起。
       </p>
@@ -171,6 +209,8 @@ async function applyOverride(value: number): Promise<void> {
 /* 渐变底上的幽灵按钮:naive-ui 的主题色在这里会看不见,直接用原生按钮自绘 */
 .sched-banner__cancel {
   flex: none;
+  display: inline-flex;
+  align-items: center;
   border: 1px solid rgb(255 255 255 / 0.7);
   border-radius: 6px;
   background: transparent;
@@ -188,6 +228,31 @@ async function applyOverride(value: number): Promise<void> {
 .sched-banner__cancel:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+/* 取消按钮是原生自绘的,拿不到 naive-ui 的 loading 圈,这里自己补一个 */
+.sched-banner__spin {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 5px;
+  border: 1.5px solid rgb(255 255 255 / 0.4);
+  border-top-color: #fff;
+  border-radius: 50%;
+  vertical-align: -1px;
+  animation: sched-spin 0.7s linear infinite;
+}
+
+@keyframes sched-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sched-banner__spin {
+    animation-duration: 1.4s;
+  }
 }
 
 .sched-banner__actions {

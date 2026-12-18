@@ -62,3 +62,16 @@ export function apiPost<T = unknown>(url: string, body: unknown): Promise<T> {
 export function errText(e: unknown, fallback = '操作失败,请重试'): string {
   return e instanceof Error && e.message ? e.message : fallback;
 }
+
+/** 是否为 `AbortSignal.timeout()` 触发的超时(undici / 浏览器都抛 TimeoutError 的 DOMException)。 */
+export function isTimeoutError(e: unknown): boolean {
+  return typeof e === 'object' && e !== null && (e as { name?: string }).name === 'TimeoutError';
+}
+
+/**
+ * 同 errText,但把超时单独翻成中文:超时抛的是 DOMException,`message` 是浏览器英文原文
+ * (如 "The operation was aborted due to timeout"),直接透给用户像是程序报错。
+ */
+export function timeoutText(e: unknown, fallback: string, timedOut = '请求超时,请稍后重试'): string {
+  return isTimeoutError(e) ? timedOut : errText(e, fallback);
+}

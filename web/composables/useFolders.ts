@@ -1,9 +1,15 @@
 import { ref, type Ref } from 'vue';
 import { useToast } from './useToast';
-import { apiJson, errText } from '../utils/api';
+import { apiJson, errText, timeoutText } from '../utils/api';
 import { folderKey } from '../utils/format';
 import type { CoreDeps } from './statusContext';
 import type { ConflictPolicy, FolderInfo, GitSyncMode, Schedule } from '../types';
+
+/**
+ * 临时放行的请求上限:正常是个毫秒级的配置写入 + 暂停态重算,给 20s 足够容下慢机器;
+ * 超过它就是真卡住了,宁可告诉用户「超时」也不要让按钮一直转圈。
+ */
+const OVERRIDE_TIMEOUT_MS = 20_000;
 
 /** 文件夹相关:添加/移除(防误删确认)/编辑指派设备/ .gitignore 开关/悬停联动/同步记录。 */
 export function useFolders(deps: CoreDeps): {
@@ -56,8 +62,8 @@ export function useFolders(deps: CoreDeps): {
   /** 非空 = 打开该目录的端到端加密设置弹窗。 */
   e2eFolder: Ref<FolderInfo | null>;
   saveEditDevices: (payload: { path: string; devices: string[]; gitignore: boolean; schedule: Schedule | null; gitSync: GitSyncMode; conflictPolicy: ConflictPolicy; onDemand: boolean; gitStripCoAuthored: boolean }) => Promise<void>;
-  /** 临时放行时段约束(横幅上的「开 N 分钟」);minutes ≤ 0 = 取消。 */
-  setScheduleOverride: (minutes: number) => Promise<void>;
+  /** 临时放行时段约束(横幅上的「开 N 分钟」);minutes ≤ 0 = 取消。返回是否成功。 */
+  setScheduleOverride: (minutes: number) => Promise<boolean>;
   /** 「优先同步」:把该目录某个在传文件的块请求插到对端发送队列最前(幂等)。 */
   prioritizeFile: (f: FolderInfo, path: string) => Promise<void>;
   toggleFolderPaused: (f: FolderInfo, paused: boolean) => Promise<void>;
@@ -326,19 +332,34 @@ export function useFolders(deps: CoreDeps): {
   /**
    * 临时放行时段约束(横幅上的「开 N 分钟」):minutes ≤ 0 = 取消。
    * 只解时段,不解手动暂停与电源守卫。
+   *
+   * 返回是否成功:横幅要据此决定「失败时保留面板与已填分钟数」,别让用户重填一遍。
    */
-  async function setScheduleOverride(minutes: number): Promise<void> {
+  async function setScheduleOverride(minutes: number): Promise<boolean> {
+    // 与其它写操作同一套 busy 互斥:横幅的按钮靠它禁用,顺带挡住连点导致的重复放行。
+    if (busy.value) return false;
+    busy.value = true;
+    let ok = false;
     try {
       await apiJson('/api/schedule/override', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ minutes }),
+        // 兜底超时:后端在放行时要重算所有目录的暂停态,索引大的机器上可能迟迟不 flush 响应。
+        // 没有这一条,按钮会一直转圈、用户以为页面挂了(以前连 loading 都没有,更像死掉)。
+        signal: AbortSignal.timeout(OVERRIDE_TIMEOUT_MS),
       });
       showToast(minutes > 0 ? `已临时放行同步 ${minutes} 分钟(仅解时段约束)` : '已取消临时放行');
+      ok = true;
     } catch (e) {
-      showToast(errText(e, '临时放行失败'), 'alert');
+      showToast(timeoutText(e, '临时放行失败', '临时放行请求超时,请稍后刷新确认'), 'alert');
+    } finally {
+      busy.value = false;
     }
-    await refreshStatus();
+    // 补帧放在 loading 结束之后、且不 await:/api/status 在大索引机器上要几百毫秒,
+    // 把它算进「请求中」会让按钮白转一圈。WS 推送本身也会把新状态带回来。
+    void refreshStatus();
+    return ok;
   }
 
   async function commitFolderDevices(path: string, devices: string[]): Promise<void> {
