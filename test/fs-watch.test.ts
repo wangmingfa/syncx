@@ -30,8 +30,9 @@ import { rmDir } from './helpers.js';
 /**
  * 文件系统监听驱动的扫描 + 定时兜底全扫(fs-watcher.ts + runScan 脏目录口径)。
  *
- * 架构契约:每个「未暂停且身份校验通过」的共享目录一个递归 fs.watch;事件只当
- * 触发器,聚合到「该目录脏了」后防抖触发单目录重扫;定时全扫退化为兜底。
+ * 架构契约:每个「存在且身份校验通过」的共享目录一个递归 fs.watch(排队延后建,不在
+ * 调用栈里同步阻塞);事件只当触发器,聚合到「该目录脏了」后防抖触发单目录重扫;
+ * 停摆(暂停 / 时段外 / 电源守卫)目录保留监听只静音;定时全扫退化为兜底。
  * 防抖/退避节奏经构造参数注入短值,避免慢测试。
  */
 
@@ -198,6 +199,7 @@ describe('FolderWatchHub:失效重建与降级', () => {
     const hub = new FolderWatchHub({ debounceMs: 50, onScanDirty: (ids) => calls.push(ids) });
     try {
       hub.syncFolders([{ id: 'a', path: dirA }]);
+      // 建监听已排队到后续宏任务(不在调用栈里同步阻塞),等 drain 完再断言
       await waitFor(() => hub.hasWatcher('a'));
 
       // 删除后原地重建(inode 变化):Linux 上旧 inotify watch 已静默死亡且无 error 事件,
@@ -211,6 +213,7 @@ describe('FolderWatchHub:失效重建与降级', () => {
       rmSync(dirA, { recursive: true, force: true });
       renameSync(replacement, dirA);
       hub.syncFolders([{ id: 'a', path: dirA }]);
+      await waitFor(() => hub.hasWatcher('a'));
       expect(hub.hasWatcher('a')).toBe(true);
       // 重建后立即触发该目录扫描(补上失效空窗期的变化),不等防抖
       expect(calls.some((ids) => ids.includes('a'))).toBe(true);
@@ -264,7 +267,8 @@ describe('FolderWatchHub:失效重建与降级', () => {
       },
     });
     hub.syncFolders([{ id: 'a', path: dirA }]);
-    expect(hub.healthy).toBe(false);
+    // 平台不支持要到 drain 那一刻才试出来(建监听已延后),降级随之落地
+    await waitFor(() => !hub.healthy);
     expect(degraded).toBe(1);
     expect(hub.watchedIds()).toEqual([]);
 
@@ -298,6 +302,102 @@ describe('FolderWatchHub:失效重建与降级', () => {
       expect(hub.healthy).toBe(true); // 首次失败先退避重试
       await waitFor(() => !hub.healthy);
       expect(degraded).toBe(1);
+    } finally {
+      hub.close();
+    }
+  });
+});
+
+describe('FolderWatchHub:建监听排队延后(不在调用栈里阻塞)', () => {
+  it('syncFolders 不同步建监听:watchFn 推迟到后续宏任务,且每建一个让出一次', async () => {
+    const dirA = tmp('defer-a');
+    const dirB = tmp('defer-b');
+    const dirC = tmp('defer-c');
+    for (const d of [dirA, dirB, dirC]) mkdirSync(d, { recursive: true });
+    const { watchFn, created } = fakeWatchFactory();
+    const hub = new FolderWatchHub({ debounceMs: 50, onScanDirty: () => {}, watchFn });
+    try {
+      hub.syncFolders([{ id: 'a', path: dirA }, { id: 'b', path: dirB }, { id: 'c', path: dirC }]);
+      // 关键断言:调用栈里一个都没建。真实 watchFn 是同步阻塞的(实测 proot 上单个
+      // 目录能占住主线程几十到几百秒),在这里建就等于把当前 HTTP 响应一并按住。
+      expect(created).toHaveLength(0);
+      expect(hub.pendingIds()).toEqual(['a', 'b', 'c']);
+
+      // 同一轮只 drain 一个:让出点存在,接口 / WS 推送 / 心跳回调才能插进去
+      const seenInFirstTick = await new Promise<number>((resolve) => setImmediate(() => resolve(created.length)));
+      expect(seenInFirstTick).toBe(1);
+
+      await waitFor(() => hub.watchedIds().length === 3);
+      expect(hub.pendingIds()).toEqual([]);
+    } finally {
+      hub.close();
+    }
+  });
+
+  it('排队期间目录被摘除:drain 不再把它建回来', async () => {
+    const dirA = tmp('defer-drop');
+    mkdirSync(dirA, { recursive: true });
+    const { watchFn, created } = fakeWatchFactory();
+    const hub = new FolderWatchHub({ debounceMs: 50, onScanDirty: () => {}, watchFn });
+    try {
+      hub.syncFolders([{ id: 'a', path: dirA }]);
+      expect(created).toHaveLength(0);
+      hub.syncFolders([]); // 目录被移除 / fsWatchEnabled 关掉
+      await sleep(120);
+      expect(created).toHaveLength(0);
+      expect(hub.watchedIds()).toEqual([]);
+      expect(hub.pendingIds()).toEqual([]);
+    } finally {
+      hub.close();
+    }
+  });
+
+  it('暂停 / 时段翻转不重建 watcher:同一实例存活、arm 次数不增', async () => {
+    // 直接钉住 2026-12 事故的修复点:POST /api/schedule/override 拖到 81s 的根源就是
+    // 翻转时同步重建 8 个目录的递归 watch。翻转只改静音,不得再触发任何 arm。
+    const dirA = tmp('no-rearm');
+    mkdirSync(dirA, { recursive: true });
+    const { watchFn, created } = fakeWatchFactory();
+    const hub = new FolderWatchHub({ debounceMs: 50, onScanDirty: () => {}, watchFn });
+    try {
+      hub.syncFolders([{ id: 'a', path: dirA, muted: false }]);
+      await waitFor(() => hub.hasWatcher('a'));
+      expect(created).toHaveLength(1);
+      const first = created[0];
+
+      // 连续翻转(模拟 09:00 / 23:00 与临时放行进出窗口)
+      for (let i = 0; i < 6; i++) {
+        hub.syncFolders([{ id: 'a', path: dirA, muted: i % 2 === 0 }]);
+      }
+      await sleep(120);
+
+      expect(created, '翻转不应重新建监听').toHaveLength(1);
+      expect(created[0]).toBe(first); // 还是那个实例,没被 close + 重建
+      expect(hub.hasWatcher('a')).toBe(true);
+    } finally {
+      hub.close();
+    }
+  });
+
+  it('静音态在 watcher 上线前就已注入:先暂停后建成也不会漏静音', async () => {
+    const dirA = tmp('defer-mute');
+    mkdirSync(dirA, { recursive: true });
+    const { watchFn, emitters } = fakeWatchFactory();
+    const calls: string[][] = [];
+    const hub = new FolderWatchHub({ debounceMs: 50, onScanDirty: (ids) => calls.push(ids), watchFn });
+    try {
+      // 入队时就带 muted:drain 完那一刻事件必须已被丢弃(否则停摆期照样聚成扫描)
+      hub.syncFolders([{ id: 'a', path: dirA, muted: true }]);
+      await waitFor(() => hub.hasWatcher('a'));
+      emitters[0]!('src/a.txt');
+      await sleep(150);
+      expect(calls).toEqual([]);
+
+      // 恢复:静音解除后事件重新驱动重扫
+      hub.syncFolders([{ id: 'a', path: dirA, muted: false }]);
+      emitters[0]!('src/b.txt');
+      await waitFor(() => calls.length > 0);
+      expect(calls[0]).toEqual(['a']);
     } finally {
       hub.close();
     }
@@ -540,21 +640,43 @@ describe('manager 集成:watch 驱动的单目录重扫与兜底间隔', () => {
     }
   });
 
-  it('暂停目录不建 watcher,恢复时重建', async () => {
+  it('暂停目录保留监听但静音:停摆期事件不触发重扫,恢复后补扫并重新响应', async () => {
     const dirA = tmp('pause');
     mkdirSync(dirA, { recursive: true });
     const { manager } = makeManager('pause', {
       sharedFolders: [{ id: 'fa', path: dirA, devices: [] }],
     });
     try {
+      await manager.runScan(); // 基线
+      mockScanCalls.length = 0;
+      process.env.SYNCX_FS_WATCH_DEBOUNCE_MS = '60';
       manager.startFolderWatchers();
       await waitFor(() => manager.isFolderWatched('fa'));
+      await waitQuiet(mockScanCalls, 500);
 
+      // 暂停:watcher **不摘**。摘了就要在恢复这一刻同步重建递归 watch,而这类重建在
+      // proot/Termux 上是分钟级阻塞(实测拖住 HTTP 响应 81s),每天两次时段翻转即风暴。
       manager.setFolderPaused('fa', true);
-      expect(manager.isFolderWatched('fa')).toBe(false);
-
-      manager.setFolderPaused('fa', false);
       expect(manager.isFolderWatched('fa')).toBe(true);
+      const armed = mockScanCalls.length;
+
+      // 停摆期间的本地写入:静音丢弃,不触发重扫(与旧「摘监听」行为等价)
+      for (let i = 0; i < 3; i++) {
+        writeFileSync(join(dirA, `paused-${i}.txt`), 'v');
+        await sleep(90);
+      }
+      await sleep(150);
+      expect(mockScanCalls.length).toBe(armed);
+
+      // 恢复:静音解除 + setFolderPaused 的显式补扫兜住停摆期的改动
+      manager.setFolderPaused('fa', false);
+      await waitFor(() => mockScanCalls.length > armed);
+      await waitQuiet(mockScanCalls);
+      const resumed = mockScanCalls.length;
+
+      // 对照组:恢复后事件重新驱动重扫(静音不是永久屏蔽)
+      writeFileSync(join(dirA, 'after.txt'), 'v');
+      await waitFor(() => mockScanCalls.length > resumed);
     } finally {
       await shutdown(manager);
     }

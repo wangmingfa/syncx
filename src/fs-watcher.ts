@@ -27,6 +27,20 @@ import { existsSync, statSync, watch, type FSWatcher } from 'node:fs';
  *    再看见它;谓词由 manager 注入(与扫描同源判据),语义红线:过滤仅限忽略范围,
  *    自己写入同步文件产生的事件照常触发,daemon 自己写 .git 的场景(git 镜像提交)
  *    同样被滤 —— 这正是目的。
+ *  - 目录被时段 / 暂停 / 电源守卫挡住在停摆期间**不拆 watcher,而是静音**(muted,
+ *    见 onFsEvent)—— 2026-12 实测事故的根治:Termux+proot 上递归 watch 的创建是
+ *    同步的、按子目录逐个注册,单价约 2–7ms/条目(原生 Linux 约 50µs,慢两个数量级)。
+ *    「暂停即摘监听、恢复再重建」让每天两次(09:00 / 23:00)的时段翻转各重建 8 个目录
+ *    约 5.3 万条目,实测把 POST /api/schedule/override 拖到 81 秒返回、事件循环连卡
+ *    353 秒(界面看起来就是「点了没反应」)。静音与摘监听的**同步语义完全等价**(停摆
+ *    期间的事件本来就会被扫描门禁跳过),但翻转时不再有任何重建开销;各恢复路径
+ *    (setFolderPaused / setGlobalPaused / 电源守卫解除 / checkScheduleTransitions)本来就
+ *    会显式补扫一轮,停摆期的本地改动不靠事件补,因此静音不会漏。
+ *  - 建监听一律排队到**后续宏任务逐个执行**(见 enqueueArm),不在 syncFolders 的调用栈
+ *    里同步完成:调用方是 HTTP 请求路径与扫描对账,单个目录的递归 watch 在这类机器上
+ *    能占住主线程几十到几百秒。排队让「响应先返回、每个目录之间让出一次」成立 ——
+ *    代价是 syncFolders 之后 watcher 未必立刻存在(要等一次 drain),测试与调用方用
+ *    hasWatcher / pendingIds 观察即可。
  */
 
 /** 一个被监听的共享目录:wire id + 共享根绝对路径。 */
@@ -41,6 +55,13 @@ export interface WatchableFolder {
    * 缺省 = 不过滤,行为与无谓词时代完全一致(向后兼容)。
    */
   filterEvent?: (filename: string) => boolean;
+  /**
+   * 静音(可选):true = 该目录此刻数据面停摆(时段外 / 手动暂停 / 全局暂停 /
+   * 电源守卫),事件只丢不聚 —— 不打脏位、不触发重扫。与「摘掉 watcher」等价但
+   * 零成本:停摆期间的本地改动由各恢复路径的显式补扫兜住(见类注释)。
+   * 缺省 = 不静音。每轮对账由 manager 按最新暂停态重算(hub 只换表项,不重建 watcher)。
+   */
+  muted?: boolean;
 }
 
 /**
@@ -91,6 +112,8 @@ export interface FolderWatchHubOptions {
 export const DEFAULT_FS_WATCH_DEBOUNCE_MS = 2000;
 const DEFAULT_REBUILD_BASE_MS = 1000;
 const DEFAULT_REBUILD_MAX_MS = 30_000;
+/** 建监听耗时超过该阈值记一笔 [perf](定位「卡在哪个目录」的直接依据;口径同慢请求)。 */
+const SLOW_ARM_MS = 1000;
 /**
  * 同一目录「目录明明存在却连续创建失败」达到该次数,视为平台级不可用(而非瞬时故障):
  * 覆盖「错误不经同步抛出而走 error 事件」的平台形态,避免无限重建循环。
@@ -124,6 +147,17 @@ export class FolderWatchHub {
   private readonly dirty = new Set<string>();
   /** 各目录当前生效的事件过滤谓词(见 WatchableFolder.filterEvent);缺条目 = 不过滤。 */
   private readonly filters = new Map<string, (filename: string) => boolean>();
+  /** 各目录是否静音(见 WatchableFolder.muted);缺条目 = 不静音。 */
+  private readonly muted = new Map<string, boolean>();
+  /** 本防抖窗口内因静音丢弃的事件数(聚合进 debug 摘要)。 */
+  private mutedEvents = 0;
+  /**
+   * 待建监听的队列(按目录 id 幂等,重复对账只覆写不叠加):syncFolders 只入队,
+   * 真正的 watchFn 调用在后续宏任务里逐个 drain(见类注释的阻塞单价实测)。
+   */
+  private readonly pendingArm = new Map<string, { path: string; filterEvent?: (filename: string) => boolean; announce: boolean }>();
+  /** 是否已排一个 drain(避免多个 setImmediate 并发抽干同一队列)。 */
+  private armScheduled = false;
   /** 本防抖窗口内被谓词丢弃的忽略事件数(聚合进 debug 摘要,绝不逐事件打日志)。 */
   private droppedEvents = 0;
   private debounceTimer?: ReturnType<typeof setTimeout>;
@@ -150,24 +184,37 @@ export class FolderWatchHub {
     return [...this.watchers.keys()];
   }
 
+  /** 已排队、尚未真正建监听的目录 id(测试/观测用;drain 完就空)。 */
+  pendingIds(): string[] {
+    return [...this.pendingArm.keys()];
+  }
+
   hasWatcher(folderId: string): boolean {
     return this.watchers.has(folderId);
   }
 
   /**
-   * 对账:watchables 是「此刻应当被监听」的目录(未暂停且身份校验通过,由调用方判定)。
+   * 对账:watchables 是「此刻应当被监听」的目录(存在且身份校验通过,由调用方判定;
+   * 暂停 / 时段外的目录仍在名单里,只是静音)。
    * 多余的关闭、缺的补建;已有 watcher 的目录若根目录身份变了(被删后重建),视为
    * watcher 静默失效并 close 重建 —— 重建后立即触发该目录扫描,补上失效空窗期的变化。
+   *
+   * 静音态与谓词一样每轮对账重算、只换表项:时段 / 暂停翻转不再触发拆建(见类注释)。
+   * 新建一律入队延后,本函数不做任何可能长阻塞的 watchFn 调用。
    */
   syncFolders(watchables: WatchableFolder[]): void {
     if (this.closed) return;
     const wanted = new Map(watchables.map((w) => [w.id, w]));
-    // 快照遍历:closeOne 会原地改 map
-    for (const id of [...this.watchers.keys()]) {
+    // 静音态对**每个应当监听的目录**都刷新,包括还在排队、尚未建成的:否则「先暂停、
+    // 后建 watcher」的目录会带着未静音的表项上线,停摆期间照样把事件聚成扫描。
+    for (const w of watchables) this.muted.set(w.id, w.muted === true);
+    // 快照遍历:closeOne 会原地改 map(已建与待建都要参与「多余则摘除」对账)
+    for (const id of new Set([...this.watchers.keys(), ...this.pendingArm.keys()])) {
       const w = wanted.get(id);
       if (w === undefined) {
         this.closeOne(id);
         this.filters.delete(id);
+        this.muted.delete(id);
         continue;
       }
       // 谓词新鲜度:每次对账都换入最新谓词。事件回调按 id 现查表(见 onFsEvent),
@@ -196,15 +243,61 @@ export class FolderWatchHub {
       ) {
         this.log?.('info', `[fs-watch] folder ${id}: root identity changed since watch, rebuilding watcher`);
         this.closeOne(id);
-        this.createOne(id, w.path, { announce: true, filterEvent: w.filterEvent });
+        this.enqueueArm(id, { path: w.path, filterEvent: w.filterEvent, announce: true });
       }
     }
     if (this.platformDegraded) return;
     for (const [id, w] of wanted) {
-      if (!this.watchers.has(id) && !this.rebuildTimers.has(id)) {
-        this.createOne(id, w.path, { announce: false, filterEvent: w.filterEvent });
+      if (!this.watchers.has(id) && !this.rebuildTimers.has(id) && !this.pendingArm.has(id)) {
+        this.enqueueArm(id, { path: w.path, filterEvent: w.filterEvent, announce: false });
       }
     }
+  }
+
+  /**
+   * 排队建监听:本函数只记意图,真正的 watchFn 在后续宏任务里跑。
+   * 同 id 重复入队只覆写最新参数(谓词/静音新鲜度不丢),不会叠加成多个监听。
+   */
+  private enqueueArm(
+    id: string,
+    arm: { path: string; filterEvent?: (filename: string) => boolean; announce: boolean },
+  ): void {
+    if (this.closed || this.platformDegraded) return;
+    this.pendingArm.set(id, arm);
+    this.scheduleArmDrain();
+  }
+
+  /** 排一次 drain(setImmediate:让当前请求 / 对账调用栈先跑完并返回)。 */
+  private scheduleArmDrain(): void {
+    if (this.armScheduled || this.pendingArm.size === 0) return;
+    this.armScheduled = true;
+    setImmediate(() => {
+      this.armScheduled = false;
+      this.drainOneArm();
+    });
+  }
+
+  /**
+   * 抽一个目录建监听,完事再为下一个排一次 —— **每个目录之间让出一次主线程**。
+   * 单个目录的 watch 创建本身仍是同步的(Node 没有可裁剪的递归 watch API),但一次
+   * 只占一个目录的量,期间接口、WS 推送、心跳都能正常响应,不至于把整站冻住。
+   */
+  private drainOneArm(): void {
+    if (this.closed || this.platformDegraded) {
+      this.pendingArm.clear();
+      return;
+    }
+    const first = this.pendingArm.entries().next();
+    if (first.done) return;
+    const [id, arm] = first.value;
+    this.pendingArm.delete(id);
+    // 排队期间目录可能被摘除 / 静音态变更:对账会重新入队,这里只守「还在名单里」
+    if (this.watchers.has(id)) {
+      if (this.pendingArm.size > 0) this.scheduleArmDrain();
+      return;
+    }
+    this.createOne(id, arm.path, { announce: arm.announce, filterEvent: arm.filterEvent });
+    if (this.pendingArm.size > 0) this.scheduleArmDrain();
   }
 
   /**
@@ -230,13 +323,19 @@ export class FolderWatchHub {
   }
 
   /**
-   * fs.watch 事件入口(带 filename 形态):过滤挂点在聚合之前 —— filename 能归一化
-   * 且命中该目录谓词 → 丢弃(不打脏位、不触发重扫)。filename 为 null(部分平台的
-   * rename 形态)、归一失败、或没有谓词 → 保留原语义照常触发(向后兼容:谓词缺省时
-   * 本函数与旧的「直接 markDirty」完全一致)。
+   * fs.watch 事件入口(带 filename 形态):过滤挂点在聚合之前 —— 静音目录一律丢弃;
+   * filename 能归一化且命中该目录谓词 → 丢弃(都不打脏位、不触发重扫)。filename 为 null
+   * (部分平台的 rename 形态)、归一失败、或没有谓词 → 保留原语义照常触发(向后兼容:
+   * 谓词与静音都缺省时本函数与旧的「直接 markDirty」完全一致)。
    */
   private onFsEvent(id: string, filename: string | null): void {
     if (this.closed || this.platformDegraded) return;
+    // 静音判定在谓词之前、且不依赖 filename:停摆目录连「归一不出来的事件」也不该聚成扫描
+    if (this.muted.get(id) === true) {
+      this.mutedEvents += 1;
+      this.ensureWindow(); // 同丢弃计数:需要一个结算点才能被汇报
+      return;
+    }
     const filter = this.filters.get(id);
     if (filter !== undefined && filename !== null) {
       const rel = normalizeWatchFilename(filename, this.paths.get(id));
@@ -261,16 +360,24 @@ export class FolderWatchHub {
     if (this.closed) return;
     const dropped = this.droppedEvents;
     this.droppedEvents = 0;
+    const mutedDrops = this.mutedEvents;
+    this.mutedEvents = 0;
     if (this.dirty.size === 0) {
-      // 本窗口全是被忽略的事件:没有可重扫的目录,但丢弃计数要给一条聚合 debug
+      // 本窗口全是被丢弃的事件:没有可重扫的目录,但计数要给一条聚合 debug
       // (排查「风暴是否还在」的依据:这行持续滚动 = 事件源仍在刷,只是不再触发扫描)
-      if (dropped > 0) this.log?.('debug', `[fs-watch] dropped ${dropped} ignored fs event(s) in window, nothing to rescan`);
+      if (dropped > 0 || mutedDrops > 0) {
+        let line = `[fs-watch] dropped ${dropped} ignored`;
+        if (mutedDrops > 0) line += ` / ${mutedDrops} muted`;
+        line += ' fs event(s) in window, nothing to rescan';
+        this.log?.('debug', line);
+      }
       return;
     }
     const ids = [...this.dirty];
     this.dirty.clear();
     let line = `[fs-watch] aggregated ${ids.length} dirty folder(s), rescanning: ${ids.join(', ')}`;
     if (dropped > 0) line += `, dropped ${dropped} ignored fs event(s)`;
+    if (mutedDrops > 0) line += `, muted ${mutedDrops} fs event(s)`;
     this.log?.('debug', line);
     this.onScanDirty(ids);
   }
@@ -281,11 +388,18 @@ export class FolderWatchHub {
     opts: { announce: boolean; filterEvent?: (filename: string) => boolean },
   ): void {
     let watcher: FSWatcher;
+    const t0 = Date.now();
     try {
       watcher = this.watchFn(path, { recursive: true });
     } catch (err) {
       this.handleCreationFailure(id, path, err);
       return;
+    }
+    // 建监听的同步耗时在这类机器上是分钟量级的主角(Termux+proot 实测 2–7ms/条目),
+    // 超阈值单独记一笔:下次看到「事件循环卡顿」能直接对上「卡在哪个目录」。
+    const armedMs = Date.now() - t0;
+    if (armedMs >= SLOW_ARM_MS) {
+      this.log?.('warn', `[perf] fs.watch(recursive) ${id} ${armedMs}ms (${path})`);
     }
     // 事件入口带 filename:过滤判定挂这里、聚合之前(见 onFsEvent)。Buffer 形态
     // (编码异常的文件名)按 null 处理 —— 保留触发,不过滤。
@@ -304,7 +418,7 @@ export class FolderWatchHub {
     }
     this.creationFailures.delete(id);
     this.rebuildAttempts.delete(id);
-    this.log?.('info', `[fs-watch] watching folder ${id} (${path}, recursive)`);
+    this.log?.('info', `[fs-watch] watching folder ${id} (${path}, recursive, ${armedMs}ms)`);
     if (opts.announce) {
       // 重建/换新后的立即触发:失效空窗期(目录消失到重建)内的变化无法靠事件补,扫一轮兜住
       this.markDirty(id);
@@ -343,7 +457,10 @@ export class FolderWatchHub {
     for (const id of [...this.watchers.keys()]) this.closeOne(id);
     this.dirty.clear();
     this.filters.clear();
+    this.muted.clear();
+    this.pendingArm.clear();
     this.droppedEvents = 0;
+    this.mutedEvents = 0;
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = undefined;
@@ -398,6 +515,8 @@ export class FolderWatchHub {
       clearTimeout(timer);
       this.rebuildTimers.delete(id);
     }
+    // 排队中的建监听一并作废:否则摘除后 drain 仍会把 watcher 建回来(目录已不在名单)
+    this.pendingArm.delete(id);
     this.paths.delete(id);
     this.creationFailures.delete(id);
     this.rebuildAttempts.delete(id);
@@ -412,7 +531,10 @@ export class FolderWatchHub {
     for (const id of [...this.watchers.keys()]) this.closeOne(id);
     this.dirty.clear();
     this.filters.clear();
+    this.muted.clear();
+    this.pendingArm.clear();
     this.droppedEvents = 0;
+    this.mutedEvents = 0;
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = undefined;

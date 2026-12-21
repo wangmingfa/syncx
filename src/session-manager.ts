@@ -1976,8 +1976,9 @@ export class SyncSessionManager {
 
   /**
    * 启动文件系统监听(daemon 装配点:cli 在 manager 就绪后调用一次;测试可不调用 ——
-   * 不调用则完全不建 watcher,扫描行为与旧架构一致)。每个「未暂停且身份校验通过」
-   * 的共享目录建一个递归 fs.watch;事件经防抖聚合后驱动该目录的单目录重扫。
+   * 不调用则完全不建 watcher,扫描行为与旧架构一致)。每个「存在且身份校验通过」
+   * 的共享目录建一个递归 fs.watch(排队延后建,不阻塞启动);事件经防抖聚合后驱动
+   * 该目录的单目录重扫,停摆期间的目录只静音不摘监听。
    * 平台不支持递归 watch 时 hub 内部降级并回调 onFallbackScanIntervalChanged,
    * cli 据此把兜底定时器退回原扫描节奏(warn 只打一次,见 fs-watcher.ts)。
    */
@@ -2059,9 +2060,15 @@ export class SyncSessionManager {
   }
 
   /**
-   * watcher 集合对账:为每个「未暂停且身份校验通过」的目录保持一个监听。
+   * watcher 集合对账:为每个「目录存在且身份校验通过」的目录保持一个监听。
    * 调用时机:启动、每轮扫描开头(自愈:目录恢复挂载/身份重采后自动补建)、
-   * 暂停状态翻转、配置热重载。暂停目录不建 watcher(恢复时由本函数再建)。
+   * 暂停状态翻转、配置热重载。
+   *
+   * 暂停/时段外/电源守卫挂起的目录**不再摘监听,而是静音**(muted,见 fs-watcher):
+   * 这类翻转在 proot/Termux 上是同步重建递归 watch 的风暴源(实测一次放行拖到 81s 返回、
+   * 事件循环连卡 353s)。静音与摘监听的同步语义等价(停摆目录本来就被扫描门禁跳过,
+   * 且每个恢复路径都会显式补扫一轮),但翻转零重建成本。身份门禁仍摘除:对可能被换掉的盘
+   * 保持监听没有意义(重扫有门禁,这里省掉无谓 IO)。
    *
    * 每次对账同时为目录注入最新的事件过滤谓词(见 WatchableFolder.filterEvent):
    * 2026-10 实测事故 —— WebStorm 后台 git 集成每 ~2s 刷一次 .git/index,macOS 递归
@@ -2073,7 +2080,6 @@ export class SyncSessionManager {
     const watchables: WatchableFolder[] = [];
     if (this.fsWatchEnabled) {
       for (const folder of this.folderStates) {
-        if (this.folderPausedNow(folder)) continue;
         // 与扫描门禁同口径:身份校验失败(missing/changed/remounted)不建 watcher,
         // 防止对「可能被换掉的盘」的事件反复触发重扫(重扫本身有门禁,这里省掉无谓 IO)
         const verdict = checkFolderIdentity(folder.path, folder.config.folderIdentity);
@@ -2088,6 +2094,8 @@ export class SyncSessionManager {
         watchables.push({
           id: folder.id,
           path: folder.path,
+          // 停摆(时段外 / 手动暂停 / 全局暂停 / 电源守卫)→ 静音:监听留着,事件不聚成扫描
+          muted: this.folderPausedNow(folder),
           filterEvent: (rel) => isIgnoredPath(rules, rel, false),
         });
       }
@@ -5101,7 +5109,7 @@ export class SyncSessionManager {
     for (const session of this.activeSessions) {
       this.reconcileSessionFolders(session);
     }
-    // 暂停集合变了,watcher 集合跟着对账:暂停目录摘监听,恢复目录重建(见 syncWatchers)
+    // 暂停集合变了,watcher 只跟着改静音态(不拆建,见 syncWatchers);会话通道照常对账
     this.syncWatchers();
     this.notifyStatus();
   }
