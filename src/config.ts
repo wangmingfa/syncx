@@ -505,6 +505,14 @@ export interface Config {
    */
   fsWatchFallbackScanSecs?: number;
   /**
+   * 是否同步 `node_modules`(缺省 false = 忽略):
+   * 内置默认忽略里有一条 `node_modules`(见 ignore.ts 的 builtinIgnoreLines),
+   * 它属「默认」层而非硬忽略 —— 本字段置 true 就把这一条摘掉,node_modules 照常
+   * 参与同步(离线部署 / vendoring / 无网环境确实需要它)。
+   * 也可在单个目录的 `.syncxignore` 里写 `!node_modules` 单独放开该目录。
+   */
+  syncNodeModules?: boolean;
+  /**
    * 同步事件 Webhook 地址(见 webhook.ts):完成 / 冲突 / 错误三类事件 POST 到这里。
    * 飞书群机器人地址自动按飞书格式加签。缺省/空 = 关闭。
    */
@@ -696,6 +704,8 @@ export function loadConfig(configPath: string): Config {
     // 文件系统监听:开关只认 false(缺省 true,与 holidayAutoFetch 同一口径);间隔非法丢弃回默认 600
     fsWatchEnabled: parsed.fsWatchEnabled === false ? false : undefined,
     fsWatchFallbackScanSecs: sanitizeCount(parsed.fsWatchFallbackScanSecs, 1),
+    // 是否同步 node_modules:开关只认 true(缺省 = 忽略,与 shareEnabled 同一口径)
+    syncNodeModules: parsed.syncNodeModules === true ? true : undefined,
     // Webhook:手改 config.json 填了非字符串/空串时丢弃,与全局设置同一套「坏值回退」口径
     webhookUrl: normalizeWebhookString(parsed.webhookUrl, 500),
     webhookSecret: normalizeWebhookString(parsed.webhookSecret, 200),

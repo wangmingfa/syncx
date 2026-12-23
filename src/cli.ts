@@ -57,6 +57,7 @@ import { createUpdateChecker, downloadTarball } from './update-check.js';
 import { loadOrCreateToken, daemonStatusLines, stopDaemon, listenControl, pauseDaemon, pidFilePath, describePidHolder, type PidRecord } from './daemon.js';
 import { SyncSessionManager, type FolderDiffResult } from './session-manager.js';
 import { formatFolderDiff } from './diff-text.js';
+import { supportsWatchIgnore } from './fs-watcher.js';
 
 /**
  * 直发不可用时的用户可见原因。离线不走这里(离线会进排队),所以这几条都是
@@ -772,6 +773,8 @@ export async function run(args: ParsedArgs): Promise<void> {
           networkOnline: manager.isNetworkOnline(),
           // 数据目录:日志弹窗等处的示例命令要跟真实目录走(--config-dir 隔离时不误导)
           configDir,
+          // fs.watch 的 ignore 剪枝能力(Node 版本门槛;启动告警同源):诊断「启动暖机神慢」用
+          fsWatchIgnoreSupported: supportsWatchIgnore(),
           // 附近发现的设备:过 TTL 的先剪掉;已经配对上的从列表摘除(升格成设备卡)
           discovered: (() => {
             const now = Date.now();
@@ -1482,6 +1485,20 @@ export async function run(args: ParsedArgs): Promise<void> {
   // fs.watch 同步卡住,外部探活预算需覆盖这段,好在这是启动期一次性代价)。
   // 仍必须在首次 armScanTimer 之前启动:启动期降级(平台不支持递归 watch)要立即
   // 反映到兜底间隔上。单元测试直接调 manager.startFolderWatchers,不经过本装配序。
+  // fs-watch 的 ignore 剪枝能力(Node 版本门槛):建监听时把忽略目录(如 node_modules)
+  // 整棵跳过的能力靠 fs.watch(recursive) 的 ignore 选项,需 Node 24.14+ / 25.5+ / 26+。
+  // 不支持的版本不拦启动、不分支行为 —— 未知 option 键被 Node 静默忽略,等价于不剪枝,
+  // 只是建监听仍按整棵树的条目数挂 inotify(Termux+proot 实测 8 目录 36s,探活空等).
+  // 在这里提一回告警,把「启动要等很久」的上游原因当场点名。
+  if (supportsWatchIgnore()) {
+    logger.info(`fs-watch: Node ${process.versions.node} 支持 fs.watch 的 ignore 选项,忽略目录在建监听时剪掉`);
+  } else {
+    logger.warn(
+      `fs-watch: Node ${process.versions.node} 不支持 fs.watch 的 ignore 选项(需 24.14+ / 25.5+ / 26+):` +
+        '忽略目录(node_modules/.git 等)仍会被整棵挂监听,启动暖机按条目数计,期间接口可能连得上却答不出;' +
+        '升级 Node 可消除本告警(功能不受影响)',
+    );
+  }
   manager.startFolderWatchers();
   // git 提交检测心跳:纯 git 提交只动被监听硬忽略的 .git,检测不能再依赖扫描轮
   // (兜底全扫缺省 600s);独立 5s 心跳让「本机提交 → 本机广播」稳定在秒级,

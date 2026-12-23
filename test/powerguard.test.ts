@@ -260,6 +260,15 @@ describe('POST /api/settings 电源守卫键校验', () => {
     const res = await post(port, { pauseOnMeteredNetwork: true, pauseOnLowBattery: null, batteryPauseThreshold: 25 });
     expect(res.status).toBe(200);
     expect(patch).toEqual({ pauseOnMeteredNetwork: true, pauseOnLowBattery: null, batteryPauseThreshold: 25 });
+
+    // syncNodeModules 同为布尔键:非布尔 400,true / null 按 present-key 透传
+    expect((await post(port, { syncNodeModules: 'yes' })).status).toBe(400);
+    patch = null;
+    expect((await post(port, { syncNodeModules: true })).status).toBe(200);
+    expect(patch).toEqual({ syncNodeModules: true });
+    patch = null;
+    expect((await post(port, { syncNodeModules: null })).status).toBe(200);
+    expect(patch).toEqual({ syncNodeModules: null });
     close();
   });
 });

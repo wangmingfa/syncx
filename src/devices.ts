@@ -595,6 +595,11 @@ export interface GlobalSettingsPatch {
   fsWatchEnabled?: boolean | null;
   /** 兜底全量扫描间隔(秒,watcher 正常时生效);null = 回默认 600。 */
   fsWatchFallbackScanSecs?: number | null;
+  /**
+   * 是否同步 `node_modules`;true = 从内置默认忽略里摘掉 `node_modules` 这一条,
+   * null/false = 回缺省(忽略)。
+   */
+  syncNodeModules?: boolean | null;
 }
 
 /** 校验并收敛一个设置值:null → undefined(清除);负数/非整数拒绝(设置页的输入必须可解释)。 */
@@ -679,6 +684,10 @@ export function setGlobalSettings(configPath: string, patch: GlobalSettingsPatch
     if ('fsWatchFallbackScanSecs' in patch) {
       // null/undefined = 回默认 600(config 不留值,运行期按缺省兜底)
       config.fsWatchFallbackScanSecs = sanitizeSetting(patch.fsWatchFallbackScanSecs, 1, '兜底扫描间隔');
+    }
+    if ('syncNodeModules' in patch) {
+      // 仅 true 落盘(缺省 = 忽略 node_modules,config 不留 false 值,同 shareEnabled 口径)
+      config.syncNodeModules = patch.syncNodeModules === true ? true : undefined;
     }
   });
 }

@@ -300,6 +300,8 @@ export interface StatusData {
   discovered?: DiscoveredDevice[];
   /** 设备间直发(ADR-0028;旧后端缺省)。 */
   direct?: DirectData;
+  /** 本机 Node 是否支持 fs.watch(recursive) 的 ignore 选项(建立监听时可跳过被忽略目录;启动告警同源;旧后端缺省 = 未知)。 */
+  fsWatchIgnoreSupported?: boolean;
 }
 
 /** 局域网内发现、尚未配对的设备(一键添加后升格为设备卡)。 */

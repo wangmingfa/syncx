@@ -41,6 +41,12 @@ import { existsSync, statSync, watch, type FSWatcher } from 'node:fs';
  *    能占住主线程几十到几百秒。排队让「响应先返回、每个目录之间让出一次」成立 ——
  *    代价是 syncFolders 之后 watcher 未必立刻存在(要等一次 drain),测试与调用方用
  *    hasWatcher / pendingIds 观察即可。
+ *  - 建监听时把「忽略路径」交给 Node 的 ignore 选项剪掉(见 WatchableFolder.pruneIgnored;
+ *    Node 24.14+/25.5+/26+ 生效,不支持的旧版静默忽略该键 → 行为与无剪枝时完全一致):
+ *    命中路径连 inotify 都不挂、子树也不下钻。Termux+proot 实测 ~/code/syncx(33004 条目)
+ *    建监听 30.2s → 3.3s(inotify WD 32982 → 2570),启动暖机的主头从此。剪枝只是
+ *    优化,filterEvent 仍是正确性层(两者必须同时提供);且剪枝集在 watch() 调用时
+ *    就固化进 watcher,规则变(pruneKey 变)必须重挂才生效。
  */
 
 /** 一个被监听的共享目录:wire id + 共享根绝对路径。 */
@@ -55,6 +61,28 @@ export interface WatchableFolder {
    * 缺省 = 不过滤,行为与无谓词时代完全一致(向后兼容)。
    */
   filterEvent?: (filename: string) => boolean;
+  /**
+   * 建监听时的剪枝谓词(可选):与 filterEvent 同一口径的入参(相对共享根的 POSIX 路径),
+   * 返回 true = 该路径在建 watch 时就被**整棵跳过**(Node fs.watch 的 ignore 选项,
+   * 仅 Node 24.14+/25.5+/26+ 生效,见 supportsWatchIgnore)。
+   *
+   * 与 filterEvent 的**唯一差别是 isDir 口径**:fs.watch 的 ignore 在「进目录前」就问,
+   * 所以被忽略目录的**自身路径**必须命中(传 isDir=true),否则 node_modules 子树仍会
+   * 整个走一遍(实测:目录命中 3.3s / 2,570 WD vs 只命中子路径 6.5s / 8,447 WD)。
+   * 反方向的代价:恰名字撞上目录规则的文件(如规则 build/ 下的同名文件 build)会被多剪,
+   * 但那种文件的变更由定时兜底全扫覆盖,不误同步语义。
+   *
+   * 剪枝是**优化**不是正确性:被剪掉的部分本就命中 filterEvent、事件进来也是丢弃。
+   * 但 filterEvent 必须同时提供 —— 旧版 Node 静默忽略 ignore 选项,那层没剪到的
+   * 事件仍要靠 filterEvent 在聚合前扔掉。
+   */
+  pruneIgnored?: (relPath: string) => boolean;
+  /**
+   * 剪枝集指纹(可选):ignore 是建监听时固化进 watcher 的,规则变了必须重建 watcher
+   * 才能生效(不能像 filterEvent 那样只换表项)。指纹变 = 重挂 + announce 补扫;
+   * 指纹不变(时段/暂停翻转、无关配置变更)一律不重建 —— 不把「静音不拆建」的好处赔回去。
+   */
+  pruneKey?: string;
   /**
    * 静音(可选):true = 该目录此刻数据面停摆(时段外 / 手动暂停 / 全局暂停 /
    * 电源守卫),事件只丢不聚 —— 不打脏位、不触发重扫。与「摘掉 watcher」等价但
@@ -106,7 +134,43 @@ export interface FolderWatchHubOptions {
   /** 日志通道:watcher 启动/重建 info;聚合摘要 debug;降级 warn(只一次)。 */
   log?: (level: WatchLogLevel, line: string) => void;
   /** 注入 fs.watch 工厂(测试模拟「平台不支持递归」等创建失败用);缺省 node:fs.watch。 */
-  watchFn?: (path: string, opts: { recursive: true }) => FSWatcher;
+  watchFn?: (path: string, opts: WatchArmOptions) => FSWatcher;
+}
+
+/**
+ * 传给 fs.watch 的选项(比 node:fs 的 WatchOptions 窄:只列本模块用到的两个键,
+ * 让注入的假 watchFn 不必实现整个 DOM 式选项集)。
+ */
+export interface WatchArmOptions {
+  recursive: true;
+  /**
+   * 剪枝谓词(可选):入参是「相对监听根的路径」,返回 true = 该路径在建监听时**整棵
+   * 跳过**(既不挂 inotify,也不下钻子目录)。仅 Node 24.14+ / 25.5+ / 26+ 的递归实现
+   * 读取它(见 supportsWatchIgnore);旧版 Node 对未知 option 键静默忽略,等价于不剪枝。
+   * 所以调用点可以无条件传 —— 不支持只是没省到成本,行为与语义完全不变。
+   */
+  ignore?: (relPath: string) => boolean;
+}
+
+/**
+ * 该 Node 运行时是否支持 fs.watch(recursive) 的 ignore 选项(建监听时剪掉命中路径)。
+ *
+ * 版本口径 —— 三条线各自 backport,不能写成单调比较(`>=24.14` 会把 25.0~25.4
+ * 误判为满足):25.5.0 首发(#61433)、24.14.0 回填 24.x、26.x 起全系有;
+ * 22.x / 23.x 全线没有。
+ *
+ * 仅用于启动告警(见 cli.ts):不支持时 Node 静默忽略未知 option 键,探测不到,
+ * 也不必探测 —— 传参路径不分支,功能不受影响。
+ */
+export function supportsWatchIgnore(version: string = process.versions.node): boolean {
+  const [majRaw, minRaw] = version.trim().replace(/^v/i, '').split('.');
+  const maj = Number(majRaw);
+  const min = Number(minRaw);
+  if (!Number.isFinite(maj) || !Number.isFinite(min)) return false; // 非常规串(nightly 等):保守当不支持
+  if (maj >= 26) return true;
+  if (maj === 25) return min >= 5; // v25.5.0 (2026-01-26) 首发
+  if (maj === 24) return min >= 14; // v24.14.0 'Krypton' LTS (2026-02-24) backport
+  return false;
 }
 
 export const DEFAULT_FS_WATCH_DEBOUNCE_MS = 2000;
@@ -129,7 +193,7 @@ export class FolderWatchHub {
   private readonly onScanDirty: (folderIds: string[]) => void;
   private readonly onDegraded?: () => void;
   private readonly log?: (level: WatchLogLevel, line: string) => void;
-  private readonly watchFn: (path: string, opts: { recursive: true }) => FSWatcher;
+  private readonly watchFn: (path: string, opts: WatchArmOptions) => FSWatcher;
 
   /** 存活 watcher,按目录 wire id。 */
   private readonly watchers = new Map<string, FSWatcher>();
@@ -147,6 +211,19 @@ export class FolderWatchHub {
   private readonly dirty = new Set<string>();
   /** 各目录当前生效的事件过滤谓词(见 WatchableFolder.filterEvent);缺条目 = 不过滤。 */
   private readonly filters = new Map<string, (filename: string) => boolean>();
+  /**
+   * 各目录当前生效的剪枝谓词(见 WatchableFolder.pruneIgnored);缺条目 = 不剪枝。
+   * 与 filters 不同:它不能“换表项热替换”——Node 在 watch() 调用时就把谓词固化了,
+   * 要生效只能重建 watcher(见 syncFolders 的 pruneKey 对账)。
+   */
+  private readonly prunes = new Map<string, (relPath: string) => boolean>();
+  /** 各目录当前生效的剪枝指纹(见 WatchableFolder.pruneKey);缺条目 = 空串(无剪枝)。 */
+  private readonly pruneKeys = new Map<string, string>();
+  /**
+   * 现存 watcher 建监听时用的剪枝指纹(与 pruneKeys 对比发现“规则变了要重挂”)。
+   * 空串 = 建时没有剪枝。只在 createOne 成功后写入,closeOne 时清。
+   */
+  private readonly armedPruneKeys = new Map<string, string>();
   /** 各目录是否静音(见 WatchableFolder.muted);缺条目 = 不静音。 */
   private readonly muted = new Map<string, boolean>();
   /** 本防抖窗口内因静音丢弃的事件数(聚合进 debug 摘要)。 */
@@ -207,7 +284,15 @@ export class FolderWatchHub {
     const wanted = new Map(watchables.map((w) => [w.id, w]));
     // 静音态对**每个应当监听的目录**都刷新,包括还在排队、尚未建成的:否则「先暂停、
     // 后建 watcher」的目录会带着未静音的表项上线,停摆期间照样把事件聚成扫描。
-    for (const w of watchables) this.muted.set(w.id, w.muted === true);
+    for (const w of watchables) {
+      this.muted.set(w.id, w.muted === true);
+      // 剪枝谓词 / 指纹也每轮刷新(与 filterEvent 同节奏)。谓词在建监听时才被读取
+      // (见 createOne),指纹在下面与 armedPruneKeys 对比发现该重建。
+      if (w.pruneIgnored !== undefined) this.prunes.set(w.id, w.pruneIgnored);
+      else this.prunes.delete(w.id);
+      if (w.pruneKey !== undefined) this.pruneKeys.set(w.id, w.pruneKey);
+      else this.pruneKeys.delete(w.id);
+    }
     // 快照遍历:closeOne 会原地改 map(已建与待建都要参与「多余则摘除」对账)
     for (const id of new Set([...this.watchers.keys(), ...this.pendingArm.keys()])) {
       const w = wanted.get(id);
@@ -215,6 +300,8 @@ export class FolderWatchHub {
         this.closeOne(id);
         this.filters.delete(id);
         this.muted.delete(id);
+        this.prunes.delete(id);
+        this.pruneKeys.delete(id);
         continue;
       }
       // 谓词新鲜度:每次对账都换入最新谓词。事件回调按 id 现查表(见 onFsEvent),
@@ -223,6 +310,17 @@ export class FolderWatchHub {
       // 规则对象重建谓词闭包,两侧配合保证谓词永不陈旧。
       if (w.filterEvent !== undefined) this.filters.set(id, w.filterEvent);
       else this.filters.delete(id);
+      // 剪枝指纹变化 → 必须重建 watcher。与谓词的区别:Node 的 ignore 选项在 watch()
+      // 调用时就被固化进 watcher,不能热替表项。放宽规则(如去掉 node_modules 忽略)
+      // 后原来被剪掉的子树一个 handle 都没有,事件永远看不见,只能等兜底全扫
+      // (缺省 600s)才补;所以规则变了得重挂。指纹没变(暂停/时段翻转、无关配置
+      // 变更)一律不动 —— 不把「静音不拆建」的好处赔回去。
+      if (this.watchers.has(id) && (this.armedPruneKeys.get(id) ?? '') !== (w.pruneKey ?? '')) {
+        this.log?.('info', `[fs-watch] folder ${id}: ignore rules changed, re-arming watcher`);
+        this.closeOne(id);
+        this.enqueueArm(id, { path: w.path, filterEvent: w.filterEvent, announce: true });
+        continue;
+      }
       // 静默失效检测:目录被删后重建(inode/dev 变了),Linux 上旧 inotify watch 已死且
       // 常无 error 事件;macOS 上旧 watch 反而可能存活,换新总是安全的。ino 为 0(部分
       // 网络文件系统不提供)时无从判断,跳过该检测。
@@ -389,8 +487,25 @@ export class FolderWatchHub {
   ): void {
     let watcher: FSWatcher;
     const t0 = Date.now();
+    // 剪枝谓词从表里取(不是从 arm 快照):error 驱动的退避重建不经过 syncFolders,
+    // 表里仍是最新一份。—— Node 24.14+/25.5+/26+ 的 ignore 选项:命中者连 inotify
+    // 都不挂、子树也不下钻(实测 ~/code/syncx 33004 条目:30.2s/32982 WD → 3.3s/2570 WD)。
+    // 旧版 Node 对未知键静默忽略 → 等价于不剪枝,功能不受影响。
+    const prune = this.prunes.get(id);
+    // 归一化口径与事件入口一致(见 normalizeWatchFilename):归一不出来就不剪
+    // (false) —— 剪枝是优化,宁可多挂也不该剪掉可能该看的东西。
+    const armOpts: WatchArmOptions =
+      prune === undefined
+        ? { recursive: true }
+        : {
+            recursive: true,
+            ignore: (rel: string) => {
+              const norm = normalizeWatchFilename(rel, path);
+              return norm !== null && prune(norm);
+            },
+          };
     try {
-      watcher = this.watchFn(path, { recursive: true });
+      watcher = this.watchFn(path, armOpts);
     } catch (err) {
       this.handleCreationFailure(id, path, err);
       return;
@@ -409,6 +524,8 @@ export class FolderWatchHub {
     watcher.on('error', (err) => this.handleWatchError(id, watcher, err));
     this.watchers.set(id, watcher);
     this.paths.set(id, path);
+    // 记下这笔 watcher 建监听时用的剪枝指纹:syncFolders 据此发现「规则变了要重挂」
+    this.armedPruneKeys.set(id, this.pruneKeys.get(id) ?? '');
     if (opts.filterEvent !== undefined) this.filters.set(id, opts.filterEvent);
     try {
       const st = statSync(path);
@@ -418,7 +535,7 @@ export class FolderWatchHub {
     }
     this.creationFailures.delete(id);
     this.rebuildAttempts.delete(id);
-    this.log?.('info', `[fs-watch] watching folder ${id} (${path}, recursive, ${armedMs}ms)`);
+    this.log?.('info', `[fs-watch] watching folder ${id} (${path}, recursive, ${armedMs}ms${prune === undefined ? '' : ', prune=ignored-paths'})`);
     if (opts.announce) {
       // 重建/换新后的立即触发:失效空窗期(目录消失到重建)内的变化无法靠事件补,扫一轮兜住
       this.markDirty(id);
@@ -459,6 +576,9 @@ export class FolderWatchHub {
     this.filters.clear();
     this.muted.clear();
     this.pendingArm.clear();
+    this.prunes.clear();
+    this.pruneKeys.clear();
+    this.armedPruneKeys.clear();
     this.droppedEvents = 0;
     this.mutedEvents = 0;
     if (this.debounceTimer) {
@@ -520,9 +640,10 @@ export class FolderWatchHub {
     this.paths.delete(id);
     this.creationFailures.delete(id);
     this.rebuildAttempts.delete(id);
-    // 注意:filters 条目**刻意不在这里删** —— error 事件驱动的 close+退避重建会复用
-    // 同一谓词(事件按 id 查表),删了反而让重建空窗期的事件漏过滤。摘除目录时由
-    // syncFolders 的移除分支显式删除,降级/关闭时统一 clear。
+    this.armedPruneKeys.delete(id);
+    // 注意:filters / prunes 条目**刻意不在这里删** —— error 事件驱动的 close+退避重建会复用
+    // 同一谓词(事件按 id 查表 / 重建时从表里取剪枝谓词),删了反而让重建空窗期的事件漏过滤。
+    // 摘除目录时由 syncFolders 的移除分支显式删除,降级/关闭时统一 clear。
   }
 
   /** daemon 优雅关闭:清定时器、关全部 watcher,不留悬挂句柄。 */
@@ -533,6 +654,9 @@ export class FolderWatchHub {
     this.filters.clear();
     this.muted.clear();
     this.pendingArm.clear();
+    this.prunes.clear();
+    this.pruneKeys.clear();
+    this.armedPruneKeys.clear();
     this.droppedEvents = 0;
     this.mutedEvents = 0;
     if (this.debounceTimer) {

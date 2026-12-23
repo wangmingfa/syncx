@@ -19,7 +19,7 @@ vi.mock('../src/scanner.js', async (importOriginal) => {
   };
 });
 
-import { FolderWatchHub, normalizeWatchFilename } from '../src/fs-watcher.js';
+import { FolderWatchHub, normalizeWatchFilename, supportsWatchIgnore, type WatchArmOptions } from '../src/fs-watcher.js';
 import { isIgnoredPath, parseIgnoreRules } from '../src/ignore.js';
 import { SyncSessionManager, type SessionManagerDeps } from '../src/session-manager.js';
 import { loadConfig, type SharedFolderConfig } from '../src/config.js';
@@ -56,13 +56,17 @@ function errWithCode(code: string): Error {
  * watcher;created 保留实例引用,供「谓词热替换不重建 watcher」断言。
  */
 function fakeWatchFactory(): {
-  watchFn: (path: string, opts: { recursive: true }) => FSWatcher;
+  watchFn: (path: string, opts: WatchArmOptions) => FSWatcher;
   emitters: Array<(filename: string | null) => void>;
   created: FSWatcher[];
+  /** 每次建监听时的选项快照(断言 ignore 剪枝是否透传用)。 */
+  armOpts: WatchArmOptions[];
 } {
   const emitters: Array<(filename: string | null) => void> = [];
   const created: FSWatcher[] = [];
-  const watchFn = (): FSWatcher => {
+  const armOpts: WatchArmOptions[] = [];
+  const watchFn = (_path: string, opts: WatchArmOptions): FSWatcher => {
+    armOpts.push(opts);
     const handlers = new Map<string, (eventType: string, filename: string | null) => void>();
     const fake = {
       on: (event: string, cb: (eventType: string, filename: string | null) => void) => {
@@ -75,7 +79,7 @@ function fakeWatchFactory(): {
     emitters.push((filename) => handlers.get('change')?.('change', filename));
     return fake as unknown as FSWatcher;
   };
-  return { watchFn, emitters, created };
+  return { watchFn, emitters, created, armOpts };
 }
 
 function sleep(ms: number): Promise<void> {
@@ -547,6 +551,103 @@ describe('FolderWatchHub:忽略规则过滤(事件在聚合前丢弃)', () => {
   });
 });
 
+describe('FolderWatchHub:建监听剪枝(fs.watch 的 ignore 选项)', () => {
+  it('pruneIgnored 透传给 watchFn 的 ignore 选项,按「目录」口径命中(自身路径也命中)', async () => {
+    const dirA = tmp('prune-pass');
+    mkdirSync(dirA, { recursive: true });
+    const { watchFn, armOpts } = fakeWatchFactory();
+    const hub = new FolderWatchHub({ debounceMs: 60, onScanDirty: () => {}, watchFn });
+    try {
+      // 与 session-manager 注入同构:filterEvent 用 isDir=false(事件过滤),pruneIgnored 用
+      // isDir=true(建监听剪枝:fs.watch 在「进目录前」就问,目录自身必须命中才不进子树)
+      const rules = parseIgnoreRules(['node_modules/']);
+      hub.syncFolders([
+        {
+          id: 'a',
+          path: dirA,
+          filterEvent: (rel) => isIgnoredPath(rules, rel, false),
+          pruneIgnored: (rel) => isIgnoredPath(rules, rel, true),
+          pruneKey: 'node_modules/',
+        },
+      ]);
+      await waitFor(() => hub.hasWatcher('a'));
+      const ignore = armOpts[0]?.ignore;
+      expect(typeof ignore).toBe('function');
+      // 目录自身命中 —— 这是剪枝与事件过滤的唯一差别(isDir=false 时 node_modules 自身放行,
+      // 整棵子树照旧被走一遍,实测差一倍成本)
+      expect(ignore!('node_modules')).toBe(true);
+      expect(ignore!('node_modules/pkg/index.js')).toBe(true);
+      expect(ignore!('node_modules\\pkg\\index.js')).toBe(true); // 反斜杠形态同样命中
+      expect(ignore!('src/a.txt')).toBe(false);
+      expect(ignore!('./src/a.txt')).toBe(false);
+    } finally {
+      hub.close();
+    }
+  });
+
+  it('不提供 pruneIgnored 时不传 ignore 键(旧行为一字不改)', async () => {
+    const dirA = tmp('prune-absent');
+    mkdirSync(dirA, { recursive: true });
+    const { watchFn, armOpts } = fakeWatchFactory();
+    const hub = new FolderWatchHub({ debounceMs: 60, onScanDirty: () => {}, watchFn });
+    try {
+      hub.syncFolders([{ id: 'a', path: dirA }]);
+      await waitFor(() => hub.hasWatcher('a'));
+      expect(armOpts[0]).toBeDefined();
+      expect('ignore' in armOpts[0]!).toBe(false);
+    } finally {
+      hub.close();
+    }
+  });
+
+  it('pruneKey 变才重挂 watcher:同指纹/仅静音翻转不重建,规则变了重建并补扫', async () => {
+    const dirA = tmp('prune-rearm');
+    mkdirSync(dirA, { recursive: true });
+    const { watchFn, created, armOpts } = fakeWatchFactory();
+    const calls: string[][] = [];
+    const hub = new FolderWatchHub({ debounceMs: 60, onScanDirty: (ids) => calls.push(ids), watchFn });
+    try {
+      const base = { id: 'a', path: dirA, pruneIgnored: (rel: string) => rel === 'node_modules', pruneKey: 'node_modules/' };
+      hub.syncFolders([{ ...base, muted: false }]);
+      await waitFor(() => hub.hasWatcher('a'));
+      expect(created).toHaveLength(1);
+      expect(calls).toEqual([]); // 首次入队 announce=false,不扫描
+
+      // 指纹没变:仅静音翻转 = 只换表项(保住「暂停/时段翻转不重建」的收益)
+      hub.syncFolders([{ ...base, muted: true }]);
+      hub.syncFolders([{ ...base, muted: false }]);
+      expect(created).toHaveLength(1);
+
+      // 指纹变了(规则改动):Node 的 ignore 是 watch() 时固化进 watcher 的,只能重挂
+      hub.syncFolders([{ ...base, pruneKey: 'node_modules/\nbuild/' }]);
+      await waitFor(() => created.length === 2);
+      await waitFor(() => hub.hasWatcher('a'));
+      expect(armOpts[1]?.ignore).toBeDefined();
+      // 重挂走 announce=true:失效空窗期的变化靠立即补扫兜住
+      await waitFor(() => calls.length > 0);
+      expect(calls[calls.length - 1]).toEqual(['a']);
+    } finally {
+      hub.close();
+    }
+  });
+});
+
+describe('supportsWatchIgnore:Node 版本口径', () => {
+  it('三条版本线各自 backport:24.14+ / 25.5+ / 26+ 支持,22.x / 23.x 没有', () => {
+    expect(supportsWatchIgnore('22.24.0')).toBe(false);
+    expect(supportsWatchIgnore('23.11.0')).toBe(false);
+    expect(supportsWatchIgnore('24.13.0')).toBe(false);
+    expect(supportsWatchIgnore('24.14.0')).toBe(true);
+    expect(supportsWatchIgnore('24.21.0')).toBe(true);
+    expect(supportsWatchIgnore('25.4.0')).toBe(false);
+    expect(supportsWatchIgnore('25.5.0')).toBe(true);
+    expect(supportsWatchIgnore('25.9.0')).toBe(true);
+    expect(supportsWatchIgnore('26.0.0')).toBe(true);
+    expect(supportsWatchIgnore('v24.14.0')).toBe(true);
+    expect(supportsWatchIgnore('not-a-version')).toBe(false);
+  });
+});
+
 describe('normalizeWatchFilename:filename 归一化防御', () => {
   it('相对 POSIX 原样、反斜杠转正、绝对路径剥监听根、剥不出来当 null', () => {
     expect(normalizeWatchFilename('.git/index')).toBe('.git/index');
@@ -811,6 +912,55 @@ describe('manager 集成:syncWatchers 注入的谓词对真实目录规则生效
     } finally {
       await shutdown(manager);
     }
+  });
+});
+
+describe('manager 集成:syncNodeModules 开关(默认忽略 node_modules)', () => {
+  it('缺省 node_modules 不参与同步;syncNodeModules=true 后规则/索引刷新并补扫', async () => {
+    const dirA = tmp('sync-nm');
+    mkdirSync(join(dirA, 'node_modules', 'pkg'), { recursive: true });
+    writeFileSync(join(dirA, 'node_modules', 'pkg', 'index.js'), 'x');
+    writeFileSync(join(dirA, 'src.ts'), 'y');
+    const { manager } = makeManager('sync-nm', {
+      sharedFolders: [{ id: 'fa', path: dirA, devices: [] }],
+    });
+    try {
+      await manager.runScan();
+      const folder = manager.folderStates[0]!;
+      expect(folder.localIndex.has('src.ts')).toBe(true);
+      // 缺省:内置默认里带 node_modules 一条,包目录整棵不参与同步
+      expect(folder.localIndex.has('node_modules/pkg/index.js')).toBe(false);
+      expect(manager.getFolderIgnoreInfo('fa').builtin).toContain('node_modules');
+
+      // 开关打开:立即刷新规则文本/内存索引并补扫 -> 包目录回来参与同步
+      manager.setGlobalSettings({ syncNodeModules: true });
+      expect(manager.getFolderIgnoreInfo('fa').builtin).not.toContain('node_modules');
+      await waitFor(() => manager.folderStates[0]!.localIndex.has('node_modules/pkg/index.js'));
+
+      // 再关回去:又摘掉(同一路径的补扫后从内存索引消失)
+      manager.setGlobalSettings({ syncNodeModules: null });
+      expect(manager.getFolderIgnoreInfo('fa').builtin).toContain('node_modules');
+      await waitFor(() => !manager.folderStates[0]!.localIndex.has('node_modules/pkg/index.js'));
+    } finally {
+      await shutdown(manager);
+    }
+  });
+
+  it('devices.setGlobalSettings:syncNodeModules 仅 true 落盘,null/false 回缺省', async () => {
+    const { setGlobalSettings } = await import('../src/devices.js');
+    const dir = tmp('nm-patch');
+    const configPath = join(dir, 'config.json');
+    writeFileSync(configPath, JSON.stringify({ sharedFolders: [] }));
+
+    setGlobalSettings(configPath, { syncNodeModules: true });
+    expect(loadConfig(configPath).syncNodeModules).toBe(true);
+
+    setGlobalSettings(configPath, { syncNodeModules: false });
+    expect(loadConfig(configPath).syncNodeModules).toBeUndefined(); // 缺省 = 忽略,不留 false
+
+    setGlobalSettings(configPath, { syncNodeModules: true });
+    setGlobalSettings(configPath, { syncNodeModules: null });
+    expect(loadConfig(configPath).syncNodeModules).toBeUndefined();
   });
 });
 

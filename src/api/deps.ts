@@ -136,6 +136,8 @@ export interface ControlServerDeps {
     fsWatchEnabled?: boolean | null;
     /** 兜底全量扫描间隔(秒,watcher 正常时生效);null = 回默认 600。 */
     fsWatchFallbackScanSecs?: number | null;
+    /** 是否同步 node_modules;true = 摘掉默认忽略里的 node_modules 一条;null/false = 回缺省(忽略)。 */
+    syncNodeModules?: boolean | null;
   }) => void;
   /** 临时放行时段约束(minutes ≤ 0 = 取消);返回到期时刻(ms)。 */
   setScheduleOverride?: (minutes: number) => number | undefined;

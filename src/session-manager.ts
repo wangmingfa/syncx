@@ -36,7 +36,7 @@ import {
   readSyncxIgnoreLines,
   writeSyncxIgnoreLines,
   explainIgnore,
-  BUILTIN_IGNORE_LINES,
+  builtinIgnoreLines,
   type IgnoreRule,
   type IgnoreVerdict,
 } from './ignore.js';
@@ -940,6 +940,13 @@ export class SyncSessionManager {
    */
   private fsWatchFallbackScanSecs = DEFAULT_FS_WATCH_FALLBACK_SCAN_SECS;
   /**
+   * 是否同步 `node_modules`(config.syncNodeModules 的内存镜像,缺省 false = 忽略):
+   * 拼忽略规则时决定内置默认要不要带 `node_modules` 那一行(见 ignore.ts 的
+   * builtinIgnoreLines)。与 fsWatch 那组一样是全局设置镜像,构造/热重载/
+   * setGlobalSettings 三处同步。
+   */
+  private syncNodeModules = false;
+  /**
    * 文件系统监听 hub(见 fs-watcher.ts)。惰性创建:由 daemon 装配点 startFolderWatchers()
    * 显式启动(cli 在 manager 就绪后调用);单元测试不调用则完全不建 watcher,行为与
    * 旧架构一致。此后每轮扫描 / 暂停翻转 / 配置热重载都会经 syncWatchers 对账集合。
@@ -1037,6 +1044,7 @@ export class SyncSessionManager {
     this.versionsPerPath = bootConfig.versionsPerPath;
     this.fsWatchEnabled = bootConfig.fsWatchEnabled !== false;
     this.fsWatchFallbackScanSecs = bootConfig.fsWatchFallbackScanSecs ?? DEFAULT_FS_WATCH_FALLBACK_SCAN_SECS;
+    this.syncNodeModules = bootConfig.syncNodeModules === true;
     this.syncSchedule = bootConfig.syncSchedule;
     this.scheduleOverrideUntil = bootConfig.scheduleOverrideUntil;
     setHistoryMaxEvents(bootConfig.historyMaxEvents);
@@ -1342,7 +1350,7 @@ export class SyncSessionManager {
     // 而 listEntries 是全表扫描,启动时对每个目录重复调用不划算。
     const stored = index.listEntries();
     // 忽略规则每设备本地:.gitignore(默认并入,可按目录关闭)+ .syncxignore(优先级更高)
-    const ignoreLines = readFolderIgnoreLines(f.path, f.useGitignore !== false);
+    const ignoreLines = readFolderIgnoreLines(f.path, f.useGitignore !== false, this.syncNodeModules);
     const loadRules = parseIgnoreRules(ignoreLines);
     // 装载期回溯清理(与扫描期的 purgeNowIgnoredEntries 同口径):
     //  - 硬忽略路径:历史条目(含墓碑)直接断根。旧版本曾把 .git 当普通内容索引
@@ -1693,13 +1701,31 @@ export class SyncSessionManager {
     const folder = this.folderStates.find((f) => resolve(f.path) === resolve(path));
     if (folder) {
       folder.config = loadConfig(this.configPath).sharedFolders.find((f) => resolve(f.path) === resolve(path)) ?? folder.config;
-      folder.ignoreLines = readFolderIgnoreLines(folder.path, folder.config.useGitignore !== false);
+      folder.ignoreLines = readFolderIgnoreLines(folder.path, folder.config.useGitignore !== false, this.syncNodeModules);
       folder.localIndex = new Map(
         filterIndexedEntries(parseIgnoreRules(folder.ignoreLines), folder.index.listEntries()).map((e) => [e.path, e]),
       );
       // 规则变了,watch 事件的过滤谓词也要跟着换(syncWatchers 每次对账重建谓词、
       // hub 侧换表项热替换,见 fs-watcher.syncFolders)
       if (this.watchHub) this.syncWatchers();
+    }
+  }
+
+  /**
+   * 全局忽略开关(syncNodeModules)变化后,刷新全部目录的规则文本与内存索引。
+   * 与 refreshFolderIgnoreRules 同一口径(只差作用域):规则文本变了但不等下一轮扫描
+   * 重读,当下就对账、当下就生效。
+   */
+  private refreshAllFolderIgnoreRules(): void {
+    for (const folder of this.folderStates) {
+      folder.ignoreLines = readFolderIgnoreLines(
+        folder.path,
+        folder.config.useGitignore !== false,
+        this.syncNodeModules,
+      );
+      folder.localIndex = new Map(
+        filterIndexedEntries(parseIgnoreRules(folder.ignoreLines), folder.index.listEntries()).map((e) => [e.path, e]),
+      );
     }
   }
 
@@ -1838,7 +1864,7 @@ export class SyncSessionManager {
       roundScannedFolders += 1;
       let diff;
       try {
-        folder.ignoreLines = readFolderIgnoreLines(folder.path, folder.config.useGitignore !== false);
+        folder.ignoreLines = readFolderIgnoreLines(folder.path, folder.config.useGitignore !== false, this.syncNodeModules);
         // 规则变更回溯清理:仅在规则相对上次清理有变化的那一轮执行(见
         // purgeNowIgnoredEntries),把不再参与同步的历史条目从索引/localIndex 摘除
         const scanRules = parseIgnoreRules(folder.ignoreLines);
@@ -2097,6 +2123,18 @@ export class SyncSessionManager {
           // 停摆(时段外 / 手动暂停 / 全局暂停 / 电源守卫)→ 静音:监听留着,事件不聚成扫描
           muted: this.folderPausedNow(folder),
           filterEvent: (rel) => isIgnoredPath(rules, rel, false),
+          // 剪枝(isDir=true)与事件过滤(isDir=false)刻意不是一个口径:fs.watch 的
+          // ignore 在「进目录前」就问,被忽略目录的**自身路径**必须命中才能不进子树 ——
+          // 传 false 时 node_modules 自身放行,整棵子树照旧走一遍(实测差一倍:目录命中
+          // 3.3s/2,570 WD vs 只命中子路径 6.5s/8,447 WD)。反方向代价:恰与目录规则
+          // 同名的普通文件会被多剪,其变更由定时兜底全扫覆盖,不误同步语义。
+          // 剪枝只是优化,正确性仍由 filterEvent 那层兜(旧版 Node 静默忽略 ignore 选项,
+          // 那层没剪到的事件仍靠 filterEvent 在聚合前扔掉)。
+          pruneIgnored: (rel) => isIgnoredPath(rules, rel, true),
+          // 指纹 = 规则全文:剪枝集在建监听时固化进 watcher(不能像 filterEvent 那样
+          // 只换表项),hub 对账时指纹变才重挂该目录 —— 与 purgeNowIgnoredEntries 同一
+          // 「规则全文即指纹」口径。时段/暂停翻转不改 ignoreLines,不会触发重建。
+          pruneKey: folder.ignoreLines.join('\n'),
         });
       }
     }
@@ -5052,7 +5090,7 @@ export class SyncSessionManager {
 
   /** 空目录工具用的忽略规则:现读磁盘的 .gitignore(按配置)+ .syncxignore,与扫描同源。 */
   private emptyDirRulesFor(folder: FolderState): ReturnType<typeof parseIgnoreRules> {
-    return parseIgnoreRules(readFolderIgnoreLines(folder.path, folder.config.useGitignore !== false));
+    return parseIgnoreRules(readFolderIgnoreLines(folder.path, folder.config.useGitignore !== false, this.syncNodeModules));
   }
 
   /** 其它共享根的归一化路径集合(嵌套屏障;语义与扫描器的 nestedRoots 一致)。 */
@@ -5474,7 +5512,8 @@ export class SyncSessionManager {
     if (!folder) throw new Error('共享目录不存在(可能刚被移除)');
     return {
       lines: readSyncxIgnoreLines(folder.path),
-      builtin: BUILTIN_IGNORE_LINES,
+      // 内置默认随全局开关变:缺省多一条 node_modules(编辑器能看到同步为何被忽略)
+      builtin: builtinIgnoreLines(this.syncNodeModules),
       useGitignore: folder.config.useGitignore !== false,
     };
   }
@@ -5496,7 +5535,7 @@ export class SyncSessionManager {
       throw new Error('忽略规则需为字符串数组:最多 500 行,每行最长 1024 字符');
     }
     writeSyncxIgnoreLines(folder.path, lines);
-    folder.ignoreLines = readFolderIgnoreLines(folder.path, folder.config.useGitignore !== false);
+    folder.ignoreLines = readFolderIgnoreLines(folder.path, folder.config.useGitignore !== false, this.syncNodeModules);
     folder.localIndex = new Map(
       filterIndexedEntries(parseIgnoreRules(folder.ignoreLines), folder.index.listEntries()).map((e) => [
         e.path,
@@ -5527,6 +5566,7 @@ export class SyncSessionManager {
       folder.path,
       folder.config.useGitignore !== false,
       draftLines ?? readSyncxIgnoreLines(folder.path),
+      this.syncNodeModules,
     );
     return explainIgnore(parseIgnoreRules(lines), rel, isDir);
   }
@@ -5551,7 +5591,14 @@ export class SyncSessionManager {
     // fs-watch 镜像同步:开关关 = 摘除全部监听退回纯定时;间隔变化 = 兜底节奏跟着变
     this.fsWatchEnabled = next.fsWatchEnabled !== false;
     this.fsWatchFallbackScanSecs = next.fsWatchFallbackScanSecs ?? DEFAULT_FS_WATCH_FALLBACK_SCAN_SECS;
+    // 是否同步 node_modules:镜像同频。变化时立刻重读各目录规则文本+内存索引
+    // (被放开的要扫回索引,被收回的要摘掉),下面 syncWatchers 跟着重挂剪枝,
+    // 再补一轮扫描让它真的生效。
+    const prevSyncNodeModules = this.syncNodeModules;
+    this.syncNodeModules = next.syncNodeModules === true;
+    if (prevSyncNodeModules !== this.syncNodeModules) this.refreshAllFolderIgnoreRules();
     if (this.watchHub) this.syncWatchers();
+    if (prevSyncNodeModules !== this.syncNodeModules) void this.runScan();
     if (prevMaxSendKbps !== this.maxSendKbps) this.rebuildRateLimitedTransports();
     if (prevVersionsPerPath !== this.versionsPerPath) this.rebuildExecutors();
     // 全局时段改了要立刻重算:改了设置的人期待的是「现在就生效」,不是下一分钟
@@ -5611,6 +5658,13 @@ export class SyncSessionManager {
       this.versionsPerPath = newConfig.versionsPerPath;
       this.fsWatchEnabled = newConfig.fsWatchEnabled !== false;
       this.fsWatchFallbackScanSecs = newConfig.fsWatchFallbackScanSecs ?? DEFAULT_FS_WATCH_FALLBACK_SCAN_SECS;
+      // 手改 config.json 的 syncNodeModules 也走同一路径生效(与 setGlobalSettings 一致)
+      const prevSyncNodeModules = this.syncNodeModules;
+      this.syncNodeModules = newConfig.syncNodeModules === true;
+      if (prevSyncNodeModules !== this.syncNodeModules) {
+        this.refreshAllFolderIgnoreRules();
+        void this.runScan();
+      }
       this.syncSchedule = newConfig.syncSchedule;
       this.scheduleOverrideUntil = newConfig.scheduleOverrideUntil;
       setHistoryMaxEvents(newConfig.historyMaxEvents);

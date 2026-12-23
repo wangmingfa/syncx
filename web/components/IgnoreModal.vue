@@ -141,6 +141,10 @@ async function test(): Promise<void> {
       <p v-if="info && info.builtin.length" class="ignore-builtin muted">
         内置默认(可被本页负向规则在文本层覆盖,但硬忽略闸门不受影响):{{ info.builtin.join(' · ') }}
       </p>
+      <p v-if="info && info.builtin.includes('node_modules')" class="ignore-builtin muted">
+        node_modules 默认不同步(包目录可再生)。要同步它:config.json 顶层写 syncNodeModules: true(全局),
+        或就在本页加一行 !node_modules(只放开本目录)。
+      </p>
 
       <!-- 实时测试器:粘贴路径即问「按当前草稿它会被忽略吗、由哪条规则决定」 -->
       <div class="ignore-test">

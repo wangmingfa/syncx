@@ -193,6 +193,9 @@ export interface StatusPayload {
   calendarStatus?: CalendarStatus;
   /** 设备间直发:收件箱元数据 + 待确认 + 在途(ADR-0028;旧后端缺省)。 */
   direct?: DirectSnapshot;
+  /** 本机 Node 是否支持 fs.watch(recursive) 的 ignore 剪枝(启动告警同源;旧后端缺省 = 未知)。
+   *  false = 建监听不能剪掉忽略目录,启动暖机按条目数计(诊断「启动要等很久」用)。 */
+  fsWatchIgnoreSupported?: boolean;
 }
 
 /** 一个采样窗口的流量增量(窗口内发/收的字节数)。 */
@@ -314,6 +317,8 @@ export interface StatusExtras {
   calendarStatus?: CalendarStatus;
   /** 设备间直发的状态快照(收件箱/待确认/在途)。 */
   direct?: DirectSnapshot;
+  /** 本机 Node 是否支持 fs.watch(recursive) 的 ignore 剪枝(启动告警同源;旧后端缺省 = 未知)。 */
+  fsWatchIgnoreSupported?: boolean;
 }
 
 export function buildStatus(
@@ -369,5 +374,6 @@ export function buildStatus(
     scheduleBanner: extras.scheduleBanner,
     calendarStatus: extras.calendarStatus,
     direct: extras.direct,
+    fsWatchIgnoreSupported: extras.fsWatchIgnoreSupported,
   };
 }

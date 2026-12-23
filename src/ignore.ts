@@ -256,6 +256,26 @@ export function filterIndexedEntries(rules: IgnoreRule[], entries: IndexEntry[])
 export const BUILTIN_IGNORE_LINES = ['.git', '.git-rewrite', '.hg', '.svn', '.syncx-trash', '.syncx-folder'];
 
 /**
+ * `node_modules` 默认不参与同步(内置默认层的又一条,可用 `!node_modules` 或
+ * `syncNodeModules: true` 放开)。
+ *
+ * 为什么进「默认」而不是「硬忽略」:同步它不会损坏任何东西,只是绝大多数场景
+ * 下是浪费 —— 包目录可再生、动辄上万条目(Termux 实测 33k 条目里占 24.5k,
+ * 递归建监听就 20s+,还要把几万个文件推给对端)。有人确实要同步(离线部署 /
+ * vendoring / 无网环境),所以留了配置开关与负向规则两条退路。
+ */
+export const NODE_MODULES_IGNORE_LINE = 'node_modules';
+
+/**
+ * 当前生效的内置默认忽略行(编辑器展示与 composeIgnoreLines 同源):
+ *  - 缺省(syncNodeModules=false)多一行 `node_modules` —— 依赖目录默认不同步;
+ *  - syncNodeModules=true(config.json 显式开启)时不含它,node_modules 照常参与同步。
+ */
+export function builtinIgnoreLines(syncNodeModules = false): string[] {
+  return syncNodeModules ? [...BUILTIN_IGNORE_LINES] : [...BUILTIN_IGNORE_LINES, NODE_MODULES_IGNORE_LINE];
+}
+
+/**
  * 硬忽略名单:**任何配置都无法解除**的路径(目录或文件名)。与 BUILTIN_IGNORE_LINES
  * 内容重合但语义不同——那一组是「默认值」,可被 `.syncxignore` 的负向规则覆盖;
  * 这一组是「硬闸门」,`.gitignore` / `.syncxignore` 里写 `!.git` 也解不开。
@@ -456,7 +476,8 @@ function readNestedGitignoreLines(folderPath: string, rootRules: IgnoreRule[]): 
 
 /**
  * 读取一个共享目录的忽略规则行(按优先级从低到高排列,后读的规则可覆盖先读的):
- * 0. 内置默认忽略(见 BUILTIN_IGNORE_LINES,永不抛错、始终并入)
+ * 0. 内置默认忽略(见 builtinIgnoreLines:六条硬命名 + 缺省带 `node_modules`,
+ *    可用 syncNodeModules 开关放开 node_modules,永不抛错、始终并入)
  * 1. 根 `.gitignore` — 仅当 useGitignore 为 true(目录配置缺省即开启)时并入
  * 2. 子目录 `.gitignore` — 同样受 useGitignore 控制,按层级由浅到深并入
  *    (更深的规则优先级更高,见 readNestedGitignoreLines);模式改写成根相对形式
@@ -466,8 +487,12 @@ function readNestedGitignoreLines(folderPath: string, rootRules: IgnoreRule[]): 
  * 注意:这里返回的只是**规则文本**,负向规则在文本层面确实能覆盖内置行;真正参与
  * 同步判定时必须走 isIgnoredPath(含硬忽略闸门),否则 `!.git` 会把 .git 重新放开。
  */
-export function readFolderIgnoreLines(folderPath: string, useGitignore: boolean): string[] {
-  return composeIgnoreLines(folderPath, useGitignore, readSyncxIgnoreLines(folderPath));
+export function readFolderIgnoreLines(
+  folderPath: string,
+  useGitignore: boolean,
+  syncNodeModules = false,
+): string[] {
+  return composeIgnoreLines(folderPath, useGitignore, readSyncxIgnoreLines(folderPath), syncNodeModules);
 }
 
 /**
@@ -476,8 +501,13 @@ export function readFolderIgnoreLines(folderPath: string, useGitignore: boolean)
  * 与 readFolderIgnoreLines 同一优先级顺序(后者覆盖前者),供「忽略规则编辑器」
  * 用**未保存的草稿行**预测生效结果,而不是必须先落盘。
  */
-export function composeIgnoreLines(folderPath: string, useGitignore: boolean, syncxLines: string[]): string[] {
-  const lines: string[] = [...BUILTIN_IGNORE_LINES];
+export function composeIgnoreLines(
+  folderPath: string,
+  useGitignore: boolean,
+  syncxLines: string[],
+  syncNodeModules = false,
+): string[] {
+  const lines: string[] = builtinIgnoreLines(syncNodeModules);
   if (useGitignore) {
     const rootLines = readGitignoreLines(folderPath);
     lines.push(...rootLines);

@@ -366,3 +366,18 @@ describe('sync schedule 的配置层(迁移与清洗)', () => {
     expect(offFlag.sharedFolders[0]!.gitStripCoAuthored).toBe(false);
   });
 });
+
+describe('config: syncNodeModules(默认忽略 node_modules 的全局开关)', () => {
+  function writeCfg(body: unknown): string {
+    const path = join(tempDir(), 'config.json');
+    writeFileSync(path, JSON.stringify(body));
+    return path;
+  }
+
+  it('只认 true;缺省/非布尔/假值都按「忽略」处理', () => {
+    expect(loadConfig(writeCfg({ sharedFolders: [], syncNodeModules: true })).syncNodeModules).toBe(true);
+    expect(loadConfig(writeCfg({ sharedFolders: [], syncNodeModules: false })).syncNodeModules).toBeUndefined();
+    expect(loadConfig(writeCfg({ sharedFolders: [], syncNodeModules: 'yes' })).syncNodeModules).toBeUndefined();
+    expect(loadConfig(writeCfg({ sharedFolders: [] })).syncNodeModules).toBeUndefined();
+  });
+});

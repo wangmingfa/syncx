@@ -14,6 +14,7 @@ import {
   writeSyncxIgnoreLines,
   explainIgnore,
   BUILTIN_IGNORE_LINES,
+  builtinIgnoreLines,
 } from '../src/ignore.js';
 
 describe('ignore rules', () => {
@@ -249,9 +250,34 @@ describe('ignore editor helpers (read/write .syncxignore, compose, explain)', ()
     expect(lines.slice(0, BUILTIN_IGNORE_LINES.length)).toEqual(BUILTIN_IGNORE_LINES);
     expect(lines.indexOf('dist/')).toBeGreaterThan(BUILTIN_IGNORE_LINES.length - 1);
     expect(lines[lines.length - 1]).toBe('*.tmp');
+    // 缺省多一行 node_modules(默认忽略,见 builtinIgnoreLines)
+    expect(lines.slice(0, builtinIgnoreLines().length)).toEqual(builtinIgnoreLines());
     // 关掉 gitignore 开关后不再并入 .gitignore
     const noGit = composeIgnoreLines(dir, false, ['*.tmp']);
-    expect(noGit).toEqual([...BUILTIN_IGNORE_LINES, '*.tmp']);
+    expect(noGit).toEqual([...builtinIgnoreLines(), '*.tmp']);
+    rmDir(dir);
+  });
+
+  it('builtinIgnoreLines: node_modules 默认忽略,syncNodeModules=true 时摘掉这一条', () => {
+    // 缺省(不传) = 多一行 node_modules;与六条硬命名同在内置默认层,可被 `!` 覆盖
+    expect(builtinIgnoreLines()).toEqual([...BUILTIN_IGNORE_LINES, 'node_modules']);
+    expect(builtinIgnoreLines(false)).toEqual([...BUILTIN_IGNORE_LINES, 'node_modules']);
+    expect(builtinIgnoreLines(true)).toEqual([...BUILTIN_IGNORE_LINES]);
+
+    const dir = tempFolder();
+    // 默认:内置规则直接命中 node_modules 目录与它下面的文件
+    const def = parseIgnoreRules(readFolderIgnoreLines(dir, false));
+    expect(isIgnoredPath(def, 'node_modules', true)).toBe(true);
+    expect(isIgnoredPath(def, 'node_modules/pkg/index.js', false)).toBe(true);
+    expect(isIgnoredPath(def, 'admin/node_modules/pkg/index.js', false)).toBe(true);
+    expect(isIgnoredPath(def, 'src/app.ts', false)).toBe(false);
+    // 开关打开:这一条没了,node_modules 照常参与同步
+    const on = parseIgnoreRules(readFolderIgnoreLines(dir, false, true));
+    expect(isIgnoredPath(on, 'node_modules', true)).toBe(false);
+    expect(isIgnoredPath(on, 'node_modules/pkg/index.js', false)).toBe(false);
+    // 旧版口径的 `!node_modules` 负向规则同样能放开(与配置开关两条退路)
+    const neg = parseIgnoreRules(composeIgnoreLines(dir, false, ['!node_modules'], false));
+    expect(isIgnoredPath(neg, 'node_modules/pkg/index.js', false)).toBe(false);
     rmDir(dir);
   });
 
@@ -400,7 +426,7 @@ describe('nested .gitignore', () => {
     expect(isIgnoredPath(rules, 'crate/target/x', false)).toBe(true);
     // 关掉开关:编辑器预览也应当同步关掉嵌套规则
     expect(parseIgnoreRules(composeIgnoreLines(dir, false, [])).length).toBe(
-      parseIgnoreRules([...BUILTIN_IGNORE_LINES]).length,
+      parseIgnoreRules(builtinIgnoreLines()).length,
     );
     rmDir(dir);
   });

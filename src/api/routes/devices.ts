@@ -116,7 +116,7 @@ export async function tryDeviceRoutes(
         }
       }
       // 电源守卫/分享开关是布尔(null = 关闭);范围校验在 devices.setGlobalSettings
-      for (const key of ['pauseOnMeteredNetwork', 'pauseOnLowBattery', 'shareEnabled', 'fsWatchEnabled'] as const) {
+      for (const key of ['pauseOnMeteredNetwork', 'pauseOnLowBattery', 'shareEnabled', 'fsWatchEnabled', 'syncNodeModules'] as const) {
         if (!(key in body)) continue;
         const v = body[key];
         if (v !== null && typeof v !== 'boolean') {
@@ -167,6 +167,8 @@ export async function tryDeviceRoutes(
         // 文件系统监听:开关布尔(null = 开,缺省即开);间隔数字(null = 回默认 600)
         ...(('fsWatchEnabled' in body) ? { fsWatchEnabled: body.fsWatchEnabled === null ? null : Boolean(body.fsWatchEnabled) } : {}),
         ...(('fsWatchFallbackScanSecs' in body) ? { fsWatchFallbackScanSecs: body.fsWatchFallbackScanSecs === null ? null : Number(body.fsWatchFallbackScanSecs) } : {}),
+        // 是否同步 node_modules:true = 摘掉默认忽略里的 node_modules;null = 回缺省(忽略)
+        ...(('syncNodeModules' in body) ? { syncNodeModules: body.syncNodeModules === null ? null : Boolean(body.syncNodeModules) } : {}),
       });
       sendJson(res, 200, { ok: true });
     } catch (e) {
