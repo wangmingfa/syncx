@@ -137,11 +137,14 @@ defineProps<{ name: ActionIconName }>();
     </template>
 
     <!-- 更多(收起态占位):三个点。刻意不用「⚙/滑块」那类图标 —— 占位图标只负责
-         说「这里还有东西」,不该长得像某个具体动作,否则会被读成「这是一个设置按钮」。 -->
+         说「这里还有东西」,不该长得像某个具体动作,否则会被读成「这是一个设置按钮」。
+         半径取 2(直径 4 单位,14px 渲染下约 2.3px):其余图标统一 stroke-width 2,
+         实心点的视觉粗细要与之对齐(r=1.4 时只有 1.6px,看起来发虚、比下方的
+         设备指派设置钮细一档);圆心 5/12/19 让点距与边距相等,排布均匀。 -->
     <template v-else>
-      <circle cx="5.5" cy="12" r="1.4" fill="currentColor" stroke="none" />
-      <circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" />
-      <circle cx="18.5" cy="12" r="1.4" fill="currentColor" stroke="none" />
+      <circle cx="5" cy="12" r="2" fill="currentColor" stroke="none" />
+      <circle cx="12" cy="12" r="2" fill="currentColor" stroke="none" />
+      <circle cx="19" cy="12" r="2" fill="currentColor" stroke="none" />
     </template>
   </svg>
 </template>

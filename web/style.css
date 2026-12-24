@@ -4516,6 +4516,15 @@ html[data-skin='glass'][data-glass-lens='on'] body .n-dropdown-menu {
   backdrop-filter: var(--glass-blur) url(#syncx-glass-lens);
 }
 
+/* Tooltip 只是说明浮层,不该拦住下面的鼠标事件:它可能压在下一张卡的悬浮徽标上
+   (「双向」「冲突 N」等),默认的命中区域会把想点徽标的点击吃掉、落在 tooltip 上。
+   整块连箭头一起穿透 —— naive 给 .n-popover-arrow 单独写了 pointer-events:all,
+   不 !important 覆盖的话箭头那小块仍会挡住。 */
+body .n-popover.n-tooltip,
+body .n-popover.n-tooltip * {
+  pointer-events: none !important;
+}
+
 /* Tooltip 单独处理:它内部复用 Popover 主题,而 App.vue 给 Popover 定的半透明底
    在合并序里压过了 tooltip 自带的深气泡色 —— 于是浅色主题下变成「白底 + 我们设的
    浅色字」= 看不见。macOS 的 tooltip 本就是深磨砂,这里一律拉回深色,并把文字钉成
