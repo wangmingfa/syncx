@@ -606,6 +606,34 @@ export async function uncommittedPaths(
 }
 
 /**
+ * 给定路径集合里,哪些已经存在于 HEAD 提交树(被 git 跟踪且已提交)。
+ * 返回 null = git 调用失败:调用方按未知处理,下轮再试。
+ *
+ * 供漂移台账自愈区分「内容已随别的提交落库」与「新增文件的内容还没到」:
+ * 索引墓碑 + 盘上缺失只能证明「盘上状态与索引一致」,若 HEAD 里根本没有这个
+ * 路径,它其实是目标提交新增、数据面尚未送到的文件 —— 不能据此清台账。
+ */
+export async function pathsInHead(
+  folderPath: string,
+  relPaths: string[],
+): Promise<Set<string> | null> {
+  if (relPaths.length === 0) return new Set();
+  try {
+    const out = await gitRun(['ls-tree', '-r', '-z', '--name-only', 'HEAD', '--', ...relPaths], {
+      cwd: folderPath,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+      timeout: 10_000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    return new Set(out.split('\0').filter((s) => s !== ''));
+  } catch {
+    return null;
+  }
+}
+
+/**
  * 工作树内容是否与本机索引条目「对齐」—— 镜像提交结算的逐文件准入判据。
  *
  * 事故还原(2026-11-04,契约动机):本地提交被广播后遭改写(reset + 重做),对端

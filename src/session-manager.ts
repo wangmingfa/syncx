@@ -76,7 +76,7 @@ import { hasRoutableInterface } from './net/offline-probe.js';
 import { isSelfPeerUrl, localInterfaceAddresses } from './net/peer-address.js';
 import { CAP_BINARY1, CAP_DIRECT1, CAP_INDEX_CHUNK1 } from './handshake.js';
 import type { DirectControlMessage, DirectService, DirectTransport } from './direct.js';
-import { isGitRepo, getLastCommitHash, getCommitInfo, decodeGitPath, hasUncommittedChanges, uncommittedPaths, autoCommit, workTreeContentAligned, getUncommittedChanges, readFileAtHead, readFileAt, listCommitFiles, getCommitParents, isCommitHash, listRecentCommits, countUnpushedCommits, listUnpushedCommits, GIT_UNPUSHED_LIMIT, gitPush, findGitIndexLock, removeGitIndexLock, getUpstreamCommitHash, listRawCommitMessages, rewriteCommitMessages, type CommitInfo, type GitChangeEntry, type GitCommitEntry, type GitCommitFileEntry, type GitPushResult, type HeadReadResult, type GitIndexLockInfo, type GitIndexLockRemoveResult } from './git-monitor.js';
+import { isGitRepo, getLastCommitHash, getCommitInfo, decodeGitPath, hasUncommittedChanges, uncommittedPaths, pathsInHead, autoCommit, workTreeContentAligned, getUncommittedChanges, readFileAtHead, readFileAt, listCommitFiles, getCommitParents, isCommitHash, listRecentCommits, countUnpushedCommits, listUnpushedCommits, GIT_UNPUSHED_LIMIT, gitPush, findGitIndexLock, removeGitIndexLock, getUpstreamCommitHash, listRawCommitMessages, rewriteCommitMessages, type CommitInfo, type GitChangeEntry, type GitCommitEntry, type GitCommitFileEntry, type GitPushResult, type HeadReadResult, type GitIndexLockInfo, type GitIndexLockRemoveResult } from './git-monitor.js';
 import { scanEmptyDirs, removeEmptyDirs, type EmptyDirScanResult, type EmptyDirDeleteResult } from './empty-dirs.js';
 
 /** scheduleVerdictFor 的结论:此刻该不该同步、被哪一层挡住、下一个边界何时。 */
@@ -2615,14 +2615,26 @@ export class SyncSessionManager {
       const dirty = await uncommittedPaths(folder.path, aligned);
       if (dirty === null) continue; // git 查询失败:按未知处理,下轮再试
       const toCommit = aligned.filter((rel) => dirty.has(rel));
+      // 「对齐且干净」不等于「内容已落库」:索引墓碑 + 盘上缺失对目标新增、
+      // 数据面尚未送到的文件同样成立(2026-12-28 resource.lx 实测:自愈据此
+      // 清掉台账,随后内容落地成未跟踪文件,再无人提交)。只有 HEAD 里确实
+      // 已有该路径的才算已落库;HEAD 里没有的留在台账里等内容到达。
+      const clean = aligned.filter((rel) => !dirty.has(rel));
+      let settled: string[] = [];
+      if (clean.length > 0) {
+        const inHead = await pathsInHead(folder.path, clean);
+        if (inHead === null) continue; // git 查询失败:按未知处理,下轮再试
+        settled = clean.filter((rel) => inHead.has(rel));
+      }
       if (toCommit.length === 0) {
-        const remaining = ledger.files.filter((rel) => !aligned.includes(rel));
+        if (settled.length === 0) continue; // 内容还没到:下轮再试
+        const remaining = ledger.files.filter((rel) => !settled.includes(rel));
         this.setGitDeferredMirror(
           folder,
           remaining.length > 0 ? { hash: ledger.hash, message: ledger.message, files: remaining } : null,
         );
         this.logger.info(
-          `git drift ledger cleared without commit (content already matches HEAD): ${folder.id} (${aligned.length} 个文件)`,
+          `git drift ledger cleared without commit (content already matches HEAD): ${folder.id} (${settled.length} 个文件)`,
         );
         continue;
       }
@@ -2630,7 +2642,7 @@ export class SyncSessionManager {
       const message = `chore: 收敛镜像提交后到达的内容 (${ledger.hash.slice(0, 8)} ${truncateGitSubject(subject)})`;
       const result = await autoCommit(folder.path, message, toCommit);
       if (result.success) {
-        const remaining = ledger.files.filter((rel) => !aligned.includes(rel));
+        const remaining = ledger.files.filter((rel) => !toCommit.includes(rel) && !settled.includes(rel));
         this.setGitDeferredMirror(
           folder,
           remaining.length > 0 ? { hash: ledger.hash, message: ledger.message, files: remaining } : null,

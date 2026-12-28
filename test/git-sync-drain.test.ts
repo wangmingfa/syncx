@@ -1663,6 +1663,38 @@ describe('git mirror commit aligns content before committing and heals drift aft
     (manager as unknown as { close(): void }).close();
   });
 
+  it.skipIf(!HAS_GIT)('keeps a tombstoned new file in the drift ledger until its content lands', async () => {
+    const { share, manager, folder } = boot('full');
+    const internals = manager as unknown as Internals;
+
+    // 目标提交新增 resource.lx,但内容还没到:本机索引是墓碑、盘上也没有文件。
+    // 「墓碑 + 缺失」满足 workTreeContentAligned,但 HEAD 里也没有这个路径 ——
+    // 自愈不能据此清台账,否则内容落地后变成未跟踪文件,再没人提交。
+    folder.localIndex.set('resource.lx', tombstoneEntry('resource.lx'));
+    const msg = notify('a'.repeat(40), 'feat: 新增资源文件');
+    msg.changedFiles = ['resource.lx'];
+    internals.onGitCommitNotify(msg);
+    folder.gitCleanSince = Date.now() - 20_000;
+    await internals.flushPendingGitNotify();
+
+    expect(folder.gitDeferredMirror?.files).toEqual(['resource.lx']);
+    const afterFlush = commitCount(share);
+
+    await internals.checkGitCommits();
+    expect(folder.gitDeferredMirror?.files).toEqual(['resource.lx']);
+    expect(commitCount(share)).toBe(afterFlush);
+
+    // 内容落盘后自愈补提交,工作树干净
+    land(folder, share, 'resource.lx', 'content');
+    await internals.checkGitCommits();
+    expect(commitCount(share)).toBe(afterFlush + 1);
+    expect(git(share, ['show', '--name-only', '--format=', 'HEAD']).trim()).toBe('resource.lx');
+    expect(git(share, ['status', '--porcelain'])).toBe('');
+    expect(folder.gitDeferredMirror).toBeNull();
+
+    (manager as unknown as { close(): void }).close();
+  });
+
   it.skipIf(!HAS_GIT)('settles without a commit when nothing aligns, but still advances the baseline', async () => {
     const { dir, share, manager, folder } = boot('full');
     const internals = manager as unknown as Internals;
