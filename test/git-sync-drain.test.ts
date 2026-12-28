@@ -1631,6 +1631,38 @@ describe('git mirror commit aligns content before committing and heals drift aft
     (manager as unknown as { close(): void }).close();
   });
 
+  it.skipIf(!HAS_GIT)('defers changed files whose new content has not landed yet and heals them later', async () => {
+    const { share, manager, folder } = boot('full');
+    const internals = manager as unknown as Internals;
+
+    // README.md 盘上与索引都还是旧内容(相对 HEAD 无变更):通知说它变了,但新内容
+    // 还在数据面路上。a.txt 已落齐。旧逻辑会把 README.md 当作「对齐」塞进 stageFiles,
+    // git add 无物可 stage,通知结算后迟到内容就永久脏在 worktree。
+    folder.localIndex.set('README.md', entryFor('README.md', '# git-sync drain fixture\n'));
+    land(folder, share, 'a.txt', 'landed-a');
+
+    const msg = notify('f'.repeat(40), 'feat: 迟到内容');
+    msg.changedFiles = ['README.md', 'a.txt'];
+    internals.onGitCommitNotify(msg);
+    await internals.flushPendingGitNotify();
+
+    expect(commitCount(share)).toBe(2);
+    expect(git(share, ['show', '--name-only', '--format=', 'HEAD']).trim()).toBe('a.txt');
+    expect(folder.pendingGitNotify).toBeNull();
+    expect(folder.gitDeferredMirror?.files).toEqual(['README.md']);
+
+    // 新内容随后经数据面落盘:下一拍自愈补一笔收敛提交,工作树干净
+    land(folder, share, 'README.md', '# git-sync drain fixture\n\nnew content\n');
+    await internals.checkGitCommits();
+
+    expect(commitCount(share)).toBe(3);
+    expect(git(share, ['show', '--name-only', '--format=', 'HEAD']).trim()).toBe('README.md');
+    expect(git(share, ['status', '--porcelain'])).toBe('');
+    expect(folder.gitDeferredMirror).toBeNull();
+
+    (manager as unknown as { close(): void }).close();
+  });
+
   it.skipIf(!HAS_GIT)('settles without a commit when nothing aligns, but still advances the baseline', async () => {
     const { dir, share, manager, folder } = boot('full');
     const internals = manager as unknown as Internals;

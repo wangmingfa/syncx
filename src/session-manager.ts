@@ -2428,13 +2428,28 @@ export class SyncSessionManager {
        * 既有全量兜底不变。 */
       let stageFiles = msg.changedFiles;
       let deferredFiles: string[] = [];
+      let committedFiles: string[] = [];
       if (msg.changedFiles.length > 0) {
         const aligned: string[] = [];
         for (const rel of msg.changedFiles) {
           if (workTreeContentAligned(folder.path, rel, folder.localIndex.get(rel))) aligned.push(rel);
           else deferredFiles.push(rel);
         }
-        stageFiles = aligned;
+        // 对齐只说明「盘上字节 == 本机索引」,不代表通知对应的新内容已经落盘:
+        // 内容还在数据面路上时,盘上还是旧内容、本机索引也是旧内容,两者自然对齐,
+        // 但相对 HEAD 毫无变化。若把这种文件算进镜像提交,git add 不会 stage 任何
+        // 东西(2026-12-28 实测:129 个文件只提交了已落盘的 5 个),通知一结算,
+        // 随后到达的 124 个文件就永久脏在 worktree。再用 git status 逐路径问一遍
+        // 「相对 HEAD 是否真有未提交变更」:没有变更的视为内容未到,转入漂移台账。
+        let ready = aligned;
+        if (aligned.length > 0) {
+          const dirty = await uncommittedPaths(folder.path, aligned);
+          if (dirty !== null) {
+            ready = aligned.filter((rel) => dirty.has(rel));
+            const notYet = aligned.filter((rel) => !dirty.has(rel));
+            if (notYet.length > 0) deferredFiles.push(...notYet);
+          }
+        }
         if (aligned.length === 0) {
           // 全都不对齐:一笔也不提交 —— 半途内容绝不能被定格;但通知照常结算 +
           // 基线推进(沿用「干净工作树跳过提交但推进基线」的口径,通知本身不能
@@ -2447,9 +2462,14 @@ export class SyncSessionManager {
           this.setGitBaseline(folder, await getLastCommitHash(folder.path));
           continue;
         }
+        // 对齐但相对 HEAD 无变更的文件已经进了漂移台账;若一个待提交的都没有,
+        // 仍按既有契约落一笔 --allow-empty 空提交(两端提交链对齐),stageFiles
+        // 必须保留非空清单,否则 autoCommit 会退回全量 add -A 兜底。
+        stageFiles = ready.length > 0 ? ready : aligned;
+        committedFiles = ready;
         if (deferredFiles.length > 0) {
           this.logger.info(
-            `git mirror commit narrowed to content-aligned files: ${folder.id} — committing ${aligned.length}, deferring ${deferredFiles.length} to the drift ledger (${deferredFiles.slice(0, 10).join(', ')}${deferredFiles.length > 10 ? ' …' : ''})`,
+            `git mirror commit narrowed to content-aligned files: ${folder.id} — committing ${ready.length}, deferring ${deferredFiles.length} to the drift ledger (${deferredFiles.slice(0, 10).join(', ')}${deferredFiles.length > 10 ? ' …' : ''})`,
           );
         }
       }
@@ -2497,8 +2517,8 @@ export class SyncSessionManager {
         // 本笔镜像提交已把「此前欠着、这次对齐了」的文件一并提交:从台账摘除,
         // 否则自愈会对着 HEAD 里已有的内容再补一笔空收敛提交
         const ledger = folder.gitDeferredMirror;
-        if (ledger && stageFiles.length > 0) {
-          const remaining = ledger.files.filter((rel) => !stageFiles.includes(rel));
+        if (ledger && committedFiles.length > 0) {
+          const remaining = ledger.files.filter((rel) => !committedFiles.includes(rel));
           if (remaining.length !== ledger.files.length) {
             this.setGitDeferredMirror(folder, remaining.length > 0 ? { hash: ledger.hash, message: ledger.message, files: remaining } : null);
           }
