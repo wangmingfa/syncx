@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from 'vue';
-import { getDirectDropTarget, isSendDropsClaimed, setDirectDropTarget } from '../composables/directDropTarget';
+import { isSendDropsClaimed, setDirectDropTarget } from '../composables/directDropTarget';
 
 /**
  * 页面级拖入上传:把安装包拖到 syncx 页面任意处即出现遮罩,
@@ -52,7 +52,15 @@ function zoneInset(): { x: number; y: number } {
 
 /** 只在拖「文件」时接管:拖选中的文字/链接不参与,免得页面毫无预兆地变暗。 */
 function isFileDrag(e: DragEvent): boolean {
-  return Array.from(e.dataTransfer?.types ?? []).includes('Files');
+  const dt = e.dataTransfer;
+  if (!dt) return false;
+  return Array.from(dt.types ?? []).includes('Files') || (dt.files?.length ?? 0) > 0;
+}
+
+/** 指针当前是否落在设备卡上(设备卡自己接直发 drop,升级遮罩要让路)。 */
+function overDeviceCard(e: DragEvent): boolean {
+  const target = e.target;
+  return target instanceof Element && target.closest('[data-device-card]') !== null;
 }
 
 /** 直接用指针坐标和投放区矩形比对:拖动过程中每帧都有坐标,比跟踪 enter/leave 稳。 */
@@ -68,15 +76,23 @@ function hide(): void {
   inside.value = false;
 }
 
-/** 设备卡正在接直发文件(或发送弹窗开着):整个上传遮罩让路,别抢 dropEffect/投放。 */
-function yielding(): boolean {
-  if (!getDirectDropTarget() && !isSendDropsClaimed()) return false;
+/**
+ * 设备卡正在接直发文件(或发送弹窗开着):整个上传遮罩让路,别抢 dropEffect/投放。
+ * 设备卡判定看当前事件的实际落点,而不是共享标记是否还留着 —— 拖到设备卡后
+ * 中途取消 / dragleave 丢失时,标记可能残留,旧实现会让之后所有拖入都静默失效。
+ */
+function yielding(e: DragEvent): boolean {
+  if (!overDeviceCard(e) && !isSendDropsClaimed()) return false;
   hide();
   return true;
 }
 
 function onDragEnter(e: DragEvent): void {
-  if (!isFileDrag(e) || yielding()) return;
+  if (!isFileDrag(e)) return;
+  // 新的拖入从窗口外进来:先清掉上一轮可能残留的设备卡目标(落点就在设备卡上时
+  // DeviceList 的 dragenter 已先一步把目标设好,不能清)。
+  if (!overDeviceCard(e)) setDirectDropTarget(null);
+  if (yielding(e)) return;
   e.preventDefault();
   syncInset();
   active.value = true;
@@ -85,7 +101,7 @@ function onDragEnter(e: DragEvent): void {
 
 function onDragOver(e: DragEvent): void {
   if (!isFileDrag(e)) return;
-  if (yielding()) return;
+  if (yielding(e)) return;
   // 必须 preventDefault:否则浏览器判定这里不接受投放,后面根本不会派发 drop
   e.preventDefault();
   syncInset();
@@ -97,9 +113,12 @@ function onDragOver(e: DragEvent): void {
 
 function onDragLeave(e: DragEvent): void {
   // relatedTarget 还在页面内 = 只是从子元素挪到子元素,不收起;
-  // 为空才是真的把文件拖出了窗口。
+  // 为空才是真的把文件拖出了窗口。部分浏览器在子元素间切换时 relatedTarget
+  // 也是 null,再用坐标兜一道:指针仍在视口内就不算离开。
   if (e.relatedTarget) return;
+  if (e.clientX > 0 && e.clientY > 0 && e.clientX < window.innerWidth && e.clientY < window.innerHeight) return;
   hide();
+  setDirectDropTarget(null);
 }
 
 function onDrop(e: DragEvent): void {
@@ -108,17 +127,19 @@ function onDrop(e: DragEvent): void {
   if (isSendDropsClaimed()) {
     e.preventDefault();
     hide();
+    setDirectDropTarget(null);
     return;
   }
-  const directTarget = getDirectDropTarget();
+  const onCard = overDeviceCard(e);
   setDirectDropTarget(null);
   // 设备卡已经接管这一投:它自己 preventDefault + 打开弹窗,这里只清状态不拦。
-  if (directTarget) {
+  if (onCard) {
     hide();
     return;
   }
   e.preventDefault(); // 即使不接收,也不让浏览器直接打开这个文件
-  const hit = inZone(e);
+  // 个别 WebView 的 drop 事件坐标是 (0,0):此时沿用最后一帧 dragover 的框内判定
+  const hit = e.clientX === 0 && e.clientY === 0 ? inside.value : inZone(e);
   hide();
   if (!hit) return;
   const picked = e.dataTransfer?.files?.[0] ?? null;

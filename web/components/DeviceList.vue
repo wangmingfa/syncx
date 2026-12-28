@@ -190,6 +190,7 @@ function onDrop(e: DragEvent, deviceId: string, canSend: boolean): void {
         v-for="p in status.devices"
         :key="p.deviceId"
         class="item-card"
+        :data-device-card="canSendTo(p) ? 'true' : undefined"
         :class="{
           'is-linked': hoverDevices.includes(p.deviceId) || hoverDeviceId === p.deviceId,
           'is-drop-target': dragOverId === p.deviceId,
