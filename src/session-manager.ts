@@ -76,7 +76,7 @@ import { hasRoutableInterface } from './net/offline-probe.js';
 import { isSelfPeerUrl, localInterfaceAddresses } from './net/peer-address.js';
 import { CAP_BINARY1, CAP_DIRECT1, CAP_INDEX_CHUNK1 } from './handshake.js';
 import type { DirectControlMessage, DirectService, DirectTransport } from './direct.js';
-import { isGitRepo, getLastCommitHash, getCommitInfo, decodeGitPath, hasUncommittedChanges, autoCommit, workTreeContentAligned, getUncommittedChanges, readFileAtHead, readFileAt, listCommitFiles, getCommitParents, isCommitHash, listRecentCommits, countUnpushedCommits, listUnpushedCommits, GIT_UNPUSHED_LIMIT, gitPush, findGitIndexLock, removeGitIndexLock, getUpstreamCommitHash, listRawCommitMessages, rewriteCommitMessages, type CommitInfo, type GitChangeEntry, type GitCommitEntry, type GitCommitFileEntry, type GitPushResult, type HeadReadResult, type GitIndexLockInfo, type GitIndexLockRemoveResult } from './git-monitor.js';
+import { isGitRepo, getLastCommitHash, getCommitInfo, decodeGitPath, hasUncommittedChanges, uncommittedPaths, autoCommit, workTreeContentAligned, getUncommittedChanges, readFileAtHead, readFileAt, listCommitFiles, getCommitParents, isCommitHash, listRecentCommits, countUnpushedCommits, listUnpushedCommits, GIT_UNPUSHED_LIMIT, gitPush, findGitIndexLock, removeGitIndexLock, getUpstreamCommitHash, listRawCommitMessages, rewriteCommitMessages, type CommitInfo, type GitChangeEntry, type GitCommitEntry, type GitCommitFileEntry, type GitPushResult, type HeadReadResult, type GitIndexLockInfo, type GitIndexLockRemoveResult } from './git-monitor.js';
 import { scanEmptyDirs, removeEmptyDirs, type EmptyDirScanResult, type EmptyDirDeleteResult } from './empty-dirs.js';
 
 /** scheduleVerdictFor 的结论:此刻该不该同步、被哪一层挡住、下一个边界何时。 */
@@ -2227,11 +2227,18 @@ export class SyncSessionManager {
 
         // 检测到新提交,收集信息并广播(逐目标记账,见 broadcastGitCommit)
         const info = await getCommitInfo(folder.path, folder.lastCommitHash, currentHash);
-        if (info) this.broadcastGitCommit(folder, info);
         // 基线照常在检测当轮推进:送达保证已经交给待回执台账(未回执者在每轮扫描开头补投)。
         // 不再靠「冻住基线等下次全离线重试」—— 那种判据只要有一个对端在线就把基线推走了,
         // 其余离线对端永久收不到这一笔(内容同步了、提交少一笔,2026-09-28 实测)。
         this.setGitBaseline(folder, currentHash);
+        if (info) {
+          this.broadcastGitCommit(folder, info);
+          // 新提交刚落地时,工作树里的文件改动可能还没经过扫描广播(fs-watch 偶发
+          // 漏事件,或本轮扫描先于 checkout 完成):立刻补扫该目录,把内容经数据面
+          // 推出去。否则通知先到、内容要等下一个兜底全扫(默认 10 分钟)才到,对端
+          // 的干净观察期早已把通知结清,工作树永久脏(2026-12-28 实测约 110s 延迟)。
+          await this.runScan(new Set([folder.id]));
+        }
       }
     } finally {
       this.gitCheckRunning = false;
@@ -2386,11 +2393,24 @@ export class SyncSessionManager {
       }
       if (!(await hasUncommittedChanges(folder.path))) {
         if (now - folder.gitCleanSince < GIT_CLEAN_WORKTREE_GRACE_MS) continue; // 观察期内不结算
-        // 观察期满仍是干净的:确实没有内容要落 —— 按原口径结算并推进基线
+        // 观察期满仍是干净的:此刻确实没有可提交的内容(对端提交无净变更,或内容
+        // 还在路上)。但不能把 changedFiles 就此丢掉 —— 数据面可能晚于观察期才
+        // 落盘(2026-12-28 实测:发送端 fs-watch 漏事件,内容晚了约 110s 才广播),
+        // 通知一清、基线一推,后续到达的内容就再无人提交,工作树永久脏。把清单
+        // 记入漂移台账,内容到齐后由 healDeferredGitMirror 补一笔收敛提交;
+        // 若内容始终不来或与 HEAD 本就一致,自愈按「工作树无未提交变更」摘除,
+        // 不会产生空提交。
         folder.gitCleanSince = undefined;
-        this.logger.info(
-          `git auto-commit skipped (nothing to commit): ${folder.id} (from ${msg.fromDeviceId}) "${msg.commitMessage.split('\n')[0]}"`,
-        );
+        if (msg.changedFiles.length > 0) {
+          this.recordGitDeferredMirror(folder, msg, msg.changedFiles);
+          this.logger.info(
+            `git auto-commit skipped (nothing to commit yet): ${folder.id} (from ${msg.fromDeviceId}) "${msg.commitMessage.split('\n')[0]}" — ${msg.changedFiles.length} 个文件转入漂移台账等待内容到达`,
+          );
+        } else {
+          this.logger.info(
+            `git auto-commit skipped (nothing to commit): ${folder.id} (from ${msg.fromDeviceId}) "${msg.commitMessage.split('\n')[0]}"`,
+          );
+        }
         this.settlePendingGitNotify(folder);
         this.setGitBaseline(folder, await getLastCommitHash(folder.path));
         continue;
@@ -2568,9 +2588,27 @@ export class SyncSessionManager {
       if (!isGitRepo(folder.path)) continue;
       const aligned = ledger.files.filter((rel) => workTreeContentAligned(folder.path, rel, folder.localIndex.get(rel)));
       if (aligned.length === 0) continue; // 内容还没到齐:下轮再试(不设上限)
+      // 对齐只说明盘上内容与索引一致,不代表 HEAD 里还没有这份内容:对端提交
+      // 无净变更、或内容已随别的提交落库时,直接 autoCommit 会落一笔空提交。
+      // 逐路径问 git status,只提交真正还有未提交变更的文件;对齐且已干净的
+      // 直接从台账摘除。
+      const dirty = await uncommittedPaths(folder.path, aligned);
+      if (dirty === null) continue; // git 查询失败:按未知处理,下轮再试
+      const toCommit = aligned.filter((rel) => dirty.has(rel));
+      if (toCommit.length === 0) {
+        const remaining = ledger.files.filter((rel) => !aligned.includes(rel));
+        this.setGitDeferredMirror(
+          folder,
+          remaining.length > 0 ? { hash: ledger.hash, message: ledger.message, files: remaining } : null,
+        );
+        this.logger.info(
+          `git drift ledger cleared without commit (content already matches HEAD): ${folder.id} (${aligned.length} 个文件)`,
+        );
+        continue;
+      }
       const subject = ledger.message.split('\n')[0] ?? '';
       const message = `chore: 收敛镜像提交后到达的内容 (${ledger.hash.slice(0, 8)} ${truncateGitSubject(subject)})`;
-      const result = await autoCommit(folder.path, message, aligned);
+      const result = await autoCommit(folder.path, message, toCommit);
       if (result.success) {
         const remaining = ledger.files.filter((rel) => !aligned.includes(rel));
         this.setGitDeferredMirror(
@@ -2578,7 +2616,7 @@ export class SyncSessionManager {
           remaining.length > 0 ? { hash: ledger.hash, message: ledger.message, files: remaining } : null,
         );
         this.logger.info(
-          `git drift healed: ${folder.id} -> ${result.hash?.slice(0, 8)} (${aligned.length} 个文件: ${aligned.slice(0, 10).join(', ')}${aligned.length > 10 ? ' …' : ''})`,
+          `git drift healed: ${folder.id} -> ${result.hash?.slice(0, 8)} (${toCommit.length} 个文件: ${toCommit.slice(0, 10).join(', ')}${toCommit.length > 10 ? ' …' : ''})`,
         );
         if (result.skippedPaths?.length) {
           this.logger.warn(

@@ -687,6 +687,56 @@ describe('git auto-commit gives the data plane a grace window when the notify be
 
     (manager as unknown as { close(): void }).close();
   });
+
+  it.skipIf(!HAS_GIT)('hands late content to the drift ledger after the grace window and heals it once it lands', async () => {
+    const { dir, share, manager, folder } = boot('full');
+    const internals = manager as unknown as Internals;
+
+    // 通知先到、观察期满时内容仍未落盘(2026-12-28 实测:发送端 fs-watch 漏事件,
+    // 内容晚了约 110s 才广播):跳过提交但不能丢掉 changedFiles
+    internals.onGitCommitNotify(notify('7'.repeat(40), 'feat: 晚到的内容', ['late.txt']));
+    folder.gitCleanSince = Date.now() - 20_000;
+    await internals.flushPendingGitNotify();
+    expect(commitCount(share)).toBe(1);
+    expect(folder.pendingGitNotify).toBeNull();
+    expect(folder.gitDeferredMirror).toMatchObject({ hash: '7'.repeat(40), files: ['late.txt'] });
+    expect(deferredOnDisk(dir)).toMatchObject({ files: ['late.txt'] });
+
+    // 内容在观察期之后才经数据面落地:自愈补一笔收敛提交,工作树恢复干净
+    land(folder, share, 'late.txt', 'arrived after the grace window');
+    await internals.checkGitCommits();
+    expect(commitCount(share)).toBe(2);
+    expect(git(share, ['log', '-1', '--format=%s'])).toBe(
+      `chore: 收敛镜像提交后到达的内容 (${'7'.repeat(8)} feat: 晚到的内容)`,
+    );
+    expect(git(share, ['show', '--name-only', '--format=', 'HEAD']).trim()).toBe('late.txt');
+    expect(folder.gitDeferredMirror).toBeNull();
+    expect(deferredOnDisk(dir)).toBeUndefined();
+    expect(git(share, ['status', '--porcelain'])).toBe('');
+
+    (manager as unknown as { close(): void }).close();
+  });
+
+  it.skipIf(!HAS_GIT)('clears the deferred ledger without an empty commit when notified files already match HEAD', async () => {
+    const { share, manager, folder } = boot('full');
+    const internals = manager as unknown as Internals;
+
+    // 对端提交无净变更:README.md 已在 HEAD,工作树与索引一致
+    const readme = readFileSync(join(share, 'README.md'), 'utf8');
+    folder.localIndex.set('README.md', entryFor('README.md', readme));
+    internals.onGitCommitNotify(notify('6'.repeat(40), 'feat: 无净变更', ['README.md']));
+    folder.gitCleanSince = Date.now() - 20_000;
+    await internals.flushPendingGitNotify();
+    expect(folder.gitDeferredMirror?.files).toEqual(['README.md']);
+    expect(commitCount(share)).toBe(1);
+
+    // 自愈复查发现「对齐但工作树相对 HEAD 无变更」:摘除台账,不落空提交
+    await internals.checkGitCommits();
+    expect(commitCount(share)).toBe(1);
+    expect(folder.gitDeferredMirror).toBeNull();
+
+    (manager as unknown as { close(): void }).close();
+  });
 });
 
 describe('git commit notify relayed to the folder\'s other devices', async () => {

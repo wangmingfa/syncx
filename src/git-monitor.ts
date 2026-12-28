@@ -564,6 +564,48 @@ export async function hasUncommittedChanges(folderPath: string): Promise<boolean
 }
 
 /**
+ * 给定路径集合里,哪些在 git 工作区里还有未提交的变更(含未跟踪文件)。
+ * 返回 null = git 调用失败:调用方必须当作「未知」下轮再试,不能当成干净。
+ *
+ * 供漂移台账自愈判定「对齐且仍待提交」:对齐只说明盘上内容与索引一致,
+ * 不代表 HEAD 里还没有这份内容(可能已随别的提交落库,或对端提交本就无净变更)。
+ * 用 `-z -uall` 逐文件列出未跟踪文件,避免整棵未跟踪目录被折叠成一条后
+ * 对不上台账里的具体路径;SCRATCH_PATHSPECS 与 hasUncommittedChanges 同口径。
+ */
+export async function uncommittedPaths(
+  folderPath: string,
+  relPaths: string[],
+): Promise<Set<string> | null> {
+  if (relPaths.length === 0) return new Set();
+  try {
+    const out = await gitRun(['status', '--porcelain', '-z', '-uall', '--', ...relPaths, ...SCRATCH_PATHSPECS], {
+      cwd: folderPath,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+      timeout: 10_000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    const dirty = new Set<string>();
+    const records = out.split('\0').filter((s) => s !== '');
+    for (let i = 0; i < records.length; i++) {
+      const rec = records[i]!;
+      const xy = rec.slice(0, 2);
+      const path = rec.slice(3);
+      if (path === '') continue;
+      dirty.add(path);
+      if (xy.includes('R') || xy.includes('C')) {
+        const orig = records[++i];
+        if (orig) dirty.add(orig);
+      }
+    }
+    return dirty;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * 工作树内容是否与本机索引条目「对齐」—— 镜像提交结算的逐文件准入判据。
  *
  * 事故还原(2026-11-04,契约动机):本地提交被广播后遭改写(reset + 重做),对端
